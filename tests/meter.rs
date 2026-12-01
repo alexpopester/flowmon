@@ -1,0 +1,88 @@
+use flowmon::meter::{Meter, TapState};
+use std::time::{Duration, Instant};
+
+fn ms(n: u64) -> Duration {
+    Duration::from_millis(n)
+}
+
+#[test]
+fn rate_counts_packets_and_bits_seen_in_the_last_second() {
+    let t0 = Instant::now();
+    let mut meter = Meter::new(t0);
+    for i in 0..10 {
+        meter.record(t0 + ms(100 * i), 1000);
+    }
+
+    let snap = meter.snapshot(t0 + ms(999));
+
+    assert_eq!(snap.pps, 10.0);
+    assert_eq!(snap.bps, 80_000.0);
+    assert_eq!(snap.state, TapState::Flowing);
+}
+
+#[test]
+fn a_tap_that_has_seen_nothing_is_never() {
+    let t0 = Instant::now();
+    let meter = Meter::new(t0);
+
+    let snap = meter.snapshot(t0 + ms(5000));
+
+    assert_eq!(snap.state, TapState::Never);
+    assert_eq!(snap.pps, 0.0);
+    assert_eq!(snap.last_seen_ago, None);
+}
+
+#[test]
+fn a_tap_that_goes_quiet_becomes_idle_after_the_threshold() {
+    let t0 = Instant::now();
+    let mut meter = Meter::new(t0);
+    meter.record(t0, 500);
+
+    let still_flowing = meter.snapshot(t0 + ms(1900));
+    let idle = meter.snapshot(t0 + ms(2100));
+
+    assert_eq!(still_flowing.state, TapState::Flowing);
+    assert_eq!(idle.state, TapState::Idle);
+    assert_eq!(idle.pps, 0.0);
+    assert_eq!(idle.last_seen_ago, Some(ms(2100)));
+}
+
+#[test]
+fn idle_threshold_is_configurable() {
+    let t0 = Instant::now();
+    let mut meter = Meter::new(t0).idle_after(ms(500));
+    meter.record(t0, 500);
+
+    assert_eq!(meter.snapshot(t0 + ms(600)).state, TapState::Idle);
+}
+
+#[test]
+fn history_holds_packets_per_second_for_the_sparkline_newest_last() {
+    let t0 = Instant::now();
+    let mut meter = Meter::new(t0);
+    for i in 0..5 {
+        meter.record(t0 + ms(100 * i), 100); // second 0: 5 packets
+    }
+    for i in 0..3 {
+        meter.record(t0 + ms(2000 + 100 * i), 100); // second 2: 3 packets
+    }
+
+    let snap = meter.snapshot(t0 + ms(2500));
+
+    assert_eq!(snap.history.len(), 10);
+    assert_eq!(&snap.history[7..], &[5, 0, 3]);
+    assert_eq!(&snap.history[..7], &[0; 7]);
+}
+
+#[test]
+fn totals_count_everything_since_start() {
+    let t0 = Instant::now();
+    let mut meter = Meter::new(t0);
+    meter.record(t0, 100);
+    meter.record(t0 + ms(30_000), 60);
+
+    let snap = meter.snapshot(t0 + ms(60_000));
+
+    assert_eq!(snap.total_packets, 2);
+    assert_eq!(snap.total_bytes, 160);
+}

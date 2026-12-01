@@ -1,0 +1,33 @@
+# cargo-deny config. Run: just deny
+# Dependency policy: every crate in Cargo.toml carries a reason; prefer small in-tree code
+# over convenience crates.
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+yanked = "deny"
+
+[licenses]
+version = 2
+allow = ["MIT", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "Unicode-3.0", "BSD-3-Clause", "ISC", "Zlib"]
+# Unused allowances are fine: the TUI deps (step 2) bring more licenses in.
+unused-allowed-license = "allow"
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# Convenience crates replaced by small in-tree code. Re-adding needs a written reason.
+deny = [
+  { name = "clap" },
+  { name = "anyhow" },
+  { name = "tracing-subscriber" },
+  { name = "pcap" },          # no libpcap locally: the remote tcpdump captures
+  { name = "tokio" },         # std threads suffice for ~20 taps (docs/design.md)
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

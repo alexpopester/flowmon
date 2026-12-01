@@ -1,0 +1,217 @@
+mod common;
+
+use common::PcapBuilder;
+use flowmon::meter::TapState;
+use flowmon::tap::Tap;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+fn fixture(name: &str, bytes: &[u8]) -> PathBuf {
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
+    std::fs::write(&path, bytes).unwrap();
+    path
+}
+
+fn argv(parts: &[&str]) -> Vec<String> {
+    parts.iter().map(|s| s.to_string()).collect()
+}
+
+/// Poll until `cond` holds, failing the test after 5 s.
+fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !cond() {
+        assert!(Instant::now() < deadline, "timed out waiting for: {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn counts_packets_streamed_by_the_capture_command() {
+    let pcap = PcapBuilder::little_us()
+        .packet(1, 0, &[0; 10], 100)
+        .packet(1, 1, &[0; 10], 200)
+        .packet(1, 2, &[0; 10], 300)
+        .build();
+    let path = fixture("three.pcap", &pcap);
+
+    let tap = Tap::start(argv(&["cat", path.to_str().unwrap()]));
+
+    wait_until("3 packets", || tap.status().total_packets == 3);
+    let status = tap.status();
+    assert_eq!(status.total_bytes, 600);
+    assert_eq!(status.state, TapState::Flowing);
+}
+
+#[test]
+fn a_failing_capture_command_shows_as_error_with_its_last_stderr_line() {
+    let tap = Tap::start(argv(&[
+        "sh",
+        "-c",
+        "echo 'tcpdump: listening...' >&2; echo 'tcpdump: eth9: No such device exists' >&2; exit 1",
+    ]));
+
+    wait_until("error state", || tap.status().state == TapState::Error);
+    let error = tap.status().error.unwrap();
+    assert!(error.contains("eth9: No such device exists"), "{error}");
+    assert!(error.contains("exit status: 1"), "{error}");
+}
+
+#[test]
+fn stdout_that_is_not_pcap_is_an_error_even_while_the_command_runs() {
+    let tap = Tap::start(argv(&["sh", "-c", "echo 'Welcome to bastion01'; sleep 30"]));
+
+    wait_until("error state", || tap.status().state == TapState::Error);
+    let error = tap.status().error.unwrap();
+    assert!(error.contains("not a pcap stream"), "{error}");
+    assert!(error.contains("Welcome to bastion01"), "{error}");
+}
+
+fn alive(pid: &str) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", pid])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap()
+        .success()
+}
+
+#[test]
+fn dropping_a_tap_kills_the_whole_capture_process_tree() {
+    let pidfile = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("grandchild.pid");
+    let _ = std::fs::remove_file(&pidfile);
+    let script = format!("sleep 300 & echo $! > {}; wait", pidfile.display());
+
+    let tap = Tap::start(argv(&["sh", "-c", &script]));
+    wait_until("grandchild started", || {
+        pidfile.exists() && std::fs::read_to_string(&pidfile).unwrap().ends_with('\n')
+    });
+    let pid = std::fs::read_to_string(&pidfile)
+        .unwrap()
+        .trim()
+        .to_string();
+    assert!(alive(&pid));
+
+    drop(tap);
+
+    wait_until("grandchild killed", || !alive(&pid));
+}
+
+#[test]
+fn a_command_that_cannot_start_is_an_error_not_a_crash() {
+    let tap = Tap::start(argv(&["flowmon-no-such-command-xyz", "-i", "eth0"]));
+
+    let status = tap.status();
+    assert_eq!(status.state, TapState::Error);
+    let error = status.error.unwrap();
+    assert!(error.contains("flowmon-no-such-command-xyz"), "{error}");
+}
+
+use flowmon::tap::Retry;
+
+fn fast_retry() -> Retry {
+    Retry {
+        initial: Duration::from_millis(20),
+        max: Duration::from_millis(80),
+    }
+}
+
+/// A command that appends a line to `counter` each time it is started.
+fn counting(counter: &std::path::Path, then: &str) -> Vec<String> {
+    let _ = std::fs::remove_file(counter);
+    argv(&[
+        "sh",
+        "-c",
+        &format!("echo run >> {}; {then}", counter.display()),
+    ])
+}
+
+fn runs(counter: &std::path::Path) -> usize {
+    std::fs::read_to_string(counter)
+        .map(|s| s.lines().count())
+        .unwrap_or(0)
+}
+
+#[test]
+fn a_capture_that_dies_is_restarted_and_counting_continues() {
+    let pcap = PcapBuilder::little_us().packet(1, 0, &[0; 10], 100).build();
+    let path = fixture("one.pcap", &pcap);
+
+    let tap = Tap::start_with(argv(&["cat", path.to_str().unwrap()]), fast_retry());
+
+    wait_until("restarted twice", || tap.status().total_packets >= 3);
+}
+
+#[test]
+fn while_waiting_to_retry_the_error_says_so() {
+    let counter = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("retry-msg.count");
+    let retry = Retry {
+        initial: Duration::from_secs(5),
+        max: Duration::from_secs(5),
+    };
+
+    let tap = Tap::start_with(
+        counting(
+            &counter,
+            "echo 'ssh: connect to host vm-07 port 22: Connection refused' >&2; exit 255",
+        ),
+        retry,
+    );
+
+    wait_until("error", || tap.status().state == TapState::Error);
+    let error = tap.status().error.unwrap();
+    assert!(error.contains("Connection refused"), "{error}");
+    assert!(error.contains("retrying in 5s"), "{error}");
+}
+
+#[test]
+fn failures_that_will_not_fix_themselves_are_not_retried() {
+    for (i, stderr) in [
+        "sudo: a password is required",
+        "alex@vm-07: Permission denied (publickey).",
+        "Host key verification failed.",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let counter = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("fatal-{i}.count"));
+        let tap = Tap::start_with(
+            counting(&counter, &format!("echo '{stderr}' >&2; exit 1")),
+            fast_retry(),
+        );
+
+        wait_until("error", || tap.status().state == TapState::Error);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(runs(&counter), 1, "{stderr}");
+        assert!(!tap.status().error.unwrap().contains("retrying"));
+    }
+}
+
+#[test]
+fn retries_back_off() {
+    let counter = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("backoff.count");
+    let retry = Retry {
+        initial: Duration::from_millis(50),
+        max: Duration::from_millis(400),
+    };
+
+    let _tap = Tap::start_with(counting(&counter, "exit 1"), retry);
+    std::thread::sleep(Duration::from_millis(1500));
+
+    // Fixed 50 ms retries would run ~30 times; 50, 100, 200, 400, 400... runs ~6.
+    let n = runs(&counter);
+    assert!((3..=9).contains(&n), "{n} runs");
+}
+
+#[test]
+fn dropping_a_tap_stops_its_retries() {
+    let counter = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("drop-retry.count");
+
+    let tap = Tap::start_with(counting(&counter, "exit 1"), fast_retry());
+    wait_until("first run", || runs(&counter) >= 1);
+    drop(tap);
+    std::thread::sleep(Duration::from_millis(100));
+    let after_drop = runs(&counter);
+    std::thread::sleep(Duration::from_millis(300));
+
+    assert_eq!(runs(&counter), after_drop);
+}

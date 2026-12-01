@@ -1,0 +1,264 @@
+//! A running capture: spawns the capture command, parses its pcap stdout, and keeps a
+//! live [`Meter`]. If the command dies it is restarted with backoff, unless the failure
+//! won't fix itself (bad credentials, a sudo prompt, ...). This is where real time
+//! enters; everything below takes time as input.
+
+use crate::meter::{Meter, Snapshot, TapState};
+use crate::pcap::{PcapError, PcapStream};
+use std::io::{BufRead, BufReader, Read};
+use std::os::unix::process::CommandExt;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Restart delays: `initial`, doubling up to `max`.
+#[derive(Debug, Clone, Copy)]
+pub struct Retry {
+    pub initial: Duration,
+    pub max: Duration,
+}
+
+impl Default for Retry {
+    fn default() -> Self {
+        Retry {
+            initial: Duration::from_secs(1),
+            max: Duration::from_secs(30),
+        }
+    }
+}
+
+/// stderr lines that mean retrying is pointless until someone fixes something.
+const FATAL: [&str; 5] = [
+    "Permission denied",
+    "a password is required",
+    "a terminal is required",
+    "Host key verification failed",
+    "REMOTE HOST IDENTIFICATION HAS CHANGED",
+];
+
+struct Shared {
+    meter: Meter,
+    error: Option<String>,
+    /// When the next restart happens, while waiting for one.
+    retry_at: Option<Instant>,
+    /// Process group of the running capture command.
+    pgid: Option<u32>,
+    /// The tap was dropped: stop, and don't restart.
+    stopped: bool,
+}
+
+pub struct Tap {
+    shared: Arc<Mutex<Shared>>,
+}
+
+impl Drop for Tap {
+    fn drop(&mut self) {
+        let mut s = self.shared.lock().unwrap();
+        s.stopped = true;
+        if let Some(pgid) = s.pgid.take() {
+            stop_group(pgid);
+        }
+    }
+}
+
+/// SIGTERM the capture's process group (letting ssh close its connection cleanly, which
+/// ends the remote side), then SIGKILL whatever is left shortly after.
+fn stop_group(pgid: u32) {
+    use rustix::process::{Pid, Signal, kill_process_group};
+    let Some(pid) = Pid::from_raw(pgid as i32) else {
+        return;
+    };
+    let _ = kill_process_group(pid, Signal::TERM);
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(500));
+        let _ = kill_process_group(pid, Signal::KILL);
+    });
+}
+
+/// Its own process group, so stopping the tap reaches every process it started
+/// (sh → ssh, sudo → tcpdump, ...), not just the first one.
+fn spawn(argv: &[String]) -> std::io::Result<Child> {
+    Command::new(&argv[0])
+        .args(&argv[1..])
+        .process_group(0)
+        // Held open and never written: when flowmon goes away, however it goes, the
+        // capture wrapper sees EOF and stops the capture (through ssh too).
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+}
+
+/// How one run of the capture command ended.
+enum Outcome {
+    /// Exited successfully (e.g. a replay reached its end): restart quietly.
+    Ended,
+    /// Failed in a way that may recover: show why, restart later.
+    Failed(String),
+    /// Failed in a way that won't recover by itself: show why, stop.
+    Fatal(String),
+}
+
+impl Tap {
+    /// Start `argv`, whose stdout must be a pcap stream, restarting it with the default
+    /// backoff (1 s doubling to 30 s) whenever it dies.
+    pub fn start(argv: Vec<String>) -> Tap {
+        Tap::start_with(argv, Retry::default())
+    }
+
+    pub fn start_with(argv: Vec<String>, retry: Retry) -> Tap {
+        let shared = Arc::new(Mutex::new(Shared {
+            meter: Meter::new(Instant::now()),
+            error: None,
+            retry_at: None,
+            pgid: None,
+            stopped: false,
+        }));
+
+        // The first start is synchronous, so "cannot start" shows immediately.
+        match spawn(&argv) {
+            Ok(child) => {
+                shared.lock().unwrap().pgid = Some(child.id());
+                let s = Arc::clone(&shared);
+                std::thread::spawn(move || supervise(argv, child, retry, &s));
+            }
+            Err(e) => {
+                shared.lock().unwrap().error = Some(format!("cannot start {}: {e}", argv[0]));
+            }
+        }
+        Tap { shared }
+    }
+
+    pub fn status(&self) -> Snapshot {
+        let s = self.shared.lock().unwrap();
+        let now = Instant::now();
+        let mut snap = s.meter.snapshot(now);
+        if let Some(e) = &s.error {
+            snap.state = TapState::Error;
+            snap.error = Some(match s.retry_at {
+                Some(at) => {
+                    let secs = at.saturating_duration_since(now).as_secs_f64().ceil();
+                    format!("{e}; retrying in {secs}s")
+                }
+                None => e.clone(),
+            });
+        }
+        snap
+    }
+}
+
+/// Run the capture until the tap is dropped: wait for each run to end, then restart it
+/// after a growing delay (reset after a run that stayed up longer than `retry.max`).
+fn supervise(argv: Vec<String>, first: Child, retry: Retry, shared: &Mutex<Shared>) {
+    let mut child = first;
+    let mut delay = retry.initial;
+    loop {
+        let started = Instant::now();
+        let outcome = run(child, shared);
+        if started.elapsed() > retry.max {
+            delay = retry.initial;
+        }
+
+        {
+            let mut s = shared.lock().unwrap();
+            s.pgid = None;
+            if s.stopped {
+                return;
+            }
+            match outcome {
+                Outcome::Fatal(msg) => {
+                    s.error = Some(msg);
+                    return;
+                }
+                Outcome::Failed(msg) => s.error = Some(msg),
+                Outcome::Ended => {}
+            }
+            s.retry_at = Some(Instant::now() + delay);
+        }
+
+        // Sleep in small steps so a dropped tap stops promptly.
+        let until = Instant::now() + delay;
+        while Instant::now() < until {
+            if shared.lock().unwrap().stopped {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10).min(delay));
+        }
+        delay = (delay * 2).min(retry.max);
+
+        let mut s = shared.lock().unwrap();
+        if s.stopped {
+            return;
+        }
+        s.retry_at = None;
+        match spawn(&argv) {
+            Ok(c) => {
+                s.error = None;
+                s.pgid = Some(c.id());
+                child = c;
+            }
+            Err(e) => {
+                s.error = Some(format!("cannot start {}: {e}", argv[0]));
+                return;
+            }
+        }
+    }
+}
+
+/// One run: count packets until stdout ends, then work out why it ended.
+fn run(mut child: Child, shared: &Mutex<Shared>) -> Outcome {
+    let pgid = child.id();
+    let _keep_alive = child.stdin.take();
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let last_stderr = std::thread::spawn(move || {
+        BufReader::new(stderr)
+            .lines()
+            .map_while(Result::ok)
+            .filter(|l| !l.is_empty())
+            .last()
+    });
+
+    if let Err(e) = read_packets(stdout, shared) {
+        // Whatever printed that will print it again: don't retry.
+        stop_group(pgid);
+        let _ = child.wait();
+        return Outcome::Fatal(e.to_string());
+    }
+    let last_line = last_stderr.join().ok().flatten();
+    let status = match child.wait() {
+        Ok(s) => s,
+        Err(e) => return Outcome::Failed(format!("lost the capture command: {e}")),
+    };
+    if status.success() {
+        return Outcome::Ended;
+    }
+    let msg = match &last_line {
+        Some(line) => format!("{line} ({status})"),
+        None => format!("capture command failed ({status})"),
+    };
+    let fatal = last_line.is_some_and(|l| FATAL.iter().any(|f| l.contains(f)));
+    if fatal {
+        Outcome::Fatal(msg)
+    } else {
+        Outcome::Failed(msg)
+    }
+}
+
+/// Feed stdout through the pcap parser into the meter until EOF.
+fn read_packets(mut stdout: impl Read, shared: &Mutex<Shared>) -> Result<(), PcapError> {
+    let mut stream = PcapStream::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = match stdout.read(&mut buf) {
+            Ok(0) | Err(_) => return Ok(()),
+            Ok(n) => n,
+        };
+        let packets = stream.feed(&buf[..n])?;
+        let now = Instant::now();
+        let mut s = shared.lock().unwrap();
+        for p in packets {
+            s.meter.record(now, p.orig_len);
+        }
+    }
+}

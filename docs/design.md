@@ -1,0 +1,181 @@
+# flowmon — design
+
+A terminal display that runs many packet captures ("taps") along a data path at the same time and answers, at a glance:
+
+1. **Is anything arriving** at each hop?
+2. **At what rate** (pps / bps)?
+3. **Where along the chain does it stop**, and how much is lost between hops?
+
+Single local Rust binary. Nothing is installed on remote hosts.
+
+## Scope
+
+| v1 | v2 |
+|---|---|
+| tcpdump taps over local / ssh / docker / podman / kubectl hops | True packet matching (exact loss + per-hop latency) |
+| Rate, states, "stops here", loss estimated from rate difference vs previous hop | Optional remote helper binary for high rates |
+| Ordered chains + free grid, multiple paths as tabs | Regex gauge taps (extract a number from output) |
+| Line taps (any command; one line = one event) | |
+| `plan`, `check`, `reap`, `--record` | |
+
+## Concepts
+
+- **Tap**: one capture, made of a *location* (hop chain), an *interface*, a *filter*, and a *kind* (`pcap` or `line`).
+- **Hop chain** (`via`): ordered list of hops; each hop wraps the command of the next.
+  - `local`
+  - `ssh:<host>` — the system `ssh` binary, so `~/.ssh/config`, ProxyJump, agent and ControlMaster all apply
+  - `docker:<ctr>` / `podman:<ctr>`
+  - `kubectl:<ns>/<pod>[/<ctr>]`
+- **Path**: named, ordered list of taps (`layout = "chain"`) or unordered (`layout = "grid"`).
+- **Location alias**: a named hop chain that taps can reuse.
+
+## Capture strategy
+
+- **pcap taps**: `sudo -n tcpdump -i <if> -Q <dir> -s 96 -U -w - '<filter>'`. The pcap stream is parsed locally, giving exact packet and byte counts.
+  - Direction defaults to `in`; `direction = "in" | "out" | "both"` per tap. Warn when `-i any` is used, because forwarded traffic gets counted twice.
+  - `snaplen` can be set per tap; there is an optional per-tap packet cap and a warning when a tap's stream gets heavy.
+- **Containers (docker/podman)**: a pcap tap does **not** exec into the container. It resolves the container PID on its host and runs `sudo nsenter -t <pid> -n tcpdump ...` there, so the image needs no tcpdump. Line taps use plain `exec`.
+  - *Implemented in step 4:* `docker:<ctr>` / `podman:<ctr>` must be the last hop, and the tap is named after the container. The PID comes from `<runtime> container inspect --format '{{.State.Pid}}'`, tried without sudo first (docker group, rootless podman) and then with `sudo -n`. A missing or stopped container gets its own message and is retried, since it may come back.
+  - `plan` prints a readable summary above each command, e.g. `on vm-07 (via jump01), in docker container ingest's network` / `sudo -n nsenter -t <pid of ingest> -n tcpdump …`.
+- **k8s**: two modes:
+  - `kubectl debug` with an ephemeral netshoot-style container (kubectl access only)
+  - node access: ssh to the node, then `crictl` to find the PID, then nsenter
+- **Privileges**: assume `sudo -n`. Recognized sudo/auth failures become a clear error state and are not retried.
+
+## Command construction & quoting
+
+Commands are built as **argv lists**, never as strings. At each ssh boundary the argv is shell-quoted in-house (a small, heavily unit-tested module). `flowmon plan` and `--dry-run` print the exact final command for each tap, so you can copy, paste and debug it.
+
+**Decided in step 3:**
+- **Consecutive ssh hops collapse into one `ssh -J jump1,jump2 -- target '<cmd>'`** (ProxyJump), rather than ssh inside ssh. Keys and agent stay local, no tools are needed on the bastions, and there's only one level of remote quoting. Nested wrapping still applies when a non-ssh hop sits in between (e.g. `ssh → docker`). Not covered yet: bastions that forbid TCP forwarding, which would need a nested-ssh hop type.
+- **ssh options:** `-T`, `BatchMode=yes` (fail and show why instead of prompting inside the TUI), `ConnectTimeout=10`, and `ServerAliveInterval=5` × 3 (a dead link is noticed within ~15s). There's a `--` before the destination, so a host string can never be parsed as an option. `--ssh-config` adds `-F`, but only to the local ssh.
+- **sudo:** being root locally skips sudo only for local taps; remote taps keep `sudo -n` unless `--no-sudo` is given.
+- **Retry (implemented):** a dead capture restarts after 1s, doubling to 30s, and the backoff resets after a run that stayed up longer than that. The error row shows `…; retrying in Ns`. Not retried: `Permission denied`, sudo password/terminal prompts, host-key failures, non-pcap stdout, and commands that can't start. A clean exit (status 0) restarts quietly.
+
+## Remote cleanup
+
+**Implemented in step 4.** Every capture, local or remote, runs inside a small `sh` wrapper (`sh -c <script> flowmon-tap <capture...>`):
+- flowmon holds a pipe to each capture's stdin and never writes to it. When flowmon dies, however it dies (including SIGKILL), the pipe closes. ssh passes the EOF along, and a watcher in the wrapper kills the capture. Without this, a remote tcpdump on a quiet link would never notice, because it only fails on its next write. Tested by SIGKILLing flowmon, and by SIGKILLing only the local ssh client.
+- If the capture exits on its own, the wrapper exits with the same status, so errors and retries are unchanged.
+- **The wrapper runs unprivileged, and sudo wraps only tcpdump**, so sudoers needs to allow just `tcpdump` (plus `nsenter` for container taps). sudo ignores signals sent from its own process group, so the wrapper starts the capture under `setsid` where available, which lets the watcher's `kill` reach sudo. *This sudo relay is reasoned from sudo's source and not tested, since no passwordless sudo was available.*
+- `$0` is `flowmon-tap`. `flowmon reap -t …` runs `pkill -f '^sh -c .*flowmon-ta[p] '` once per distinct host: no sudo needed, and it matches neither the shell running pkill nor local ssh clients. Its output per host is "stopped leftover captures", "none found" or "failed: …". It also stops captures of a flowmon that is still running on that host (those taps then retry).
+- **`timeout` backstop: not done.** The stdin watcher, ssh's ServerAlive and `reap` cover the realistic cases. A forced restart every hour would cost a visible gap and add one more remote dependency. It can be added if a case turns up.
+
+## States & metrics
+
+| State | Meaning |
+|---|---|
+| flowing | packets in the current window |
+| degraded | drop vs previous hop > threshold, or below `expect_pps` |
+| idle | seen before, nothing for `idle_after` (default 2s) |
+| never | no packet since start |
+| error | transport/tcpdump failed (last stderr line shown) |
+
+- Rate is measured over a 1s window, with a ~10s sparkline.
+- **Loss (v1)** = rate difference vs the previous hop in a chain, shown as `−74%`. It's an estimate, and it's only meaningful when adjacent filters select the same traffic.
+- **"Stops here"** marks the first hop in a chain that is not flowing while the hops before it are.
+- **Loss (v2)** is opt-in per path (`match = "payload"`, `payload_offset`): a fingerprint hash per packet, matched across hops. This gives exact loss and, with roughly synced clocks, per-hop latency.
+
+## Failure behavior
+
+- Transport death: state goes to `error`, then the tap retries with backoff from 1s up to a 30s cap.
+- Auth/sudo failures (`a password is required`, `Permission denied (publickey)`, etc.) are not retried.
+- Taps are fully independent; one failing never affects the others.
+
+## UI
+
+```
+ PATH: telemetry-ingest                                     ⏸ p  ⏎ drill  q quit
+ ──────────────────────────────────────────────────────────────────────────────
+  ● sensor-gw   eth1  udp dst 5000      1.2k pps  9.8 Mb/s  ▁▃▅▇▇▆▇█  0.1s ago
+        │
+  ● fw-01       bond0 udp dst 5000      1.2k pps  9.8 Mb/s  ▁▃▅▇▇▆▇█  0.1s ago
+        │
+  ◐ relay-a     ens3  udp dst 5000       310 pps  2.5 Mb/s  ▇▆▃▂▁▁▂▁  0.4s ago  ⚠ -74%
+        │
+  ○ ingest-01   eth0  port 5000            0 pps      —     ________  never     ✖ STOPS HERE
+```
+
+Keys:
+
+| Key | Action |
+|---|---|
+| `↑↓` | select a tap |
+| `⏎` | drill-down: stderr tail + top 5 src→dst pairs |
+| `r` | restart the tap |
+| `p` | pause |
+| `s` | toggle bits/bytes |
+| `1-9` / `Tab` | switch path |
+| `q` | quit (runs cleanup) |
+
+## CLI
+
+```
+flowmon path.toml [path-name]               # run a saved path (all paths as tabs if omitted)
+flowmon -t 'ssh:jump01>ssh:vm-07>docker:ingest|eth0|udp port 5000' \
+        -t 'local|lo|tcp port 80'           # ad hoc taps; --save file.toml to keep them
+flowmon plan path.toml                      # print final commands per tap
+flowmon check path.toml --for 10s           # headless; exit 1 if any hop is never/idle
+flowmon reap [path.toml | -t ...]           # kill leftover remote captures
+flowmon ... --record dir/                   # also write dir/<tap>.pcap
+```
+
+In ad hoc tap syntax, `>` separates hops and `|` separates location / interface / filter.
+
+## Config (TOML)
+
+```toml
+[locations]
+ingest = ["ssh:jump01", "ssh:vm-07", "docker:ingest"]
+
+[path.telemetry-ingest]
+layout = "chain"            # or "grid"
+idle_after = "2s"
+degraded_drop = 0.2         # 20% below previous hop
+taps = [
+  { name = "sensor-gw", via = ["ssh:sensor-gw"], iface = "eth1",  filter = "udp dst port 5000" },
+  { name = "fw-01",     via = ["ssh:fw-01"],     iface = "bond0", filter = "udp dst port 5000", expect_pps = 1000 },
+  { name = "ingest",    via = "ingest",          iface = "eth0",  filter = "udp dst port 5000" },
+  { name = "app log",   via = "ingest", kind = "line", cmd = ["tail", "-F", "/var/log/app.log"] },
+]
+```
+
+## Stack
+
+Rust, `ratatui` + `crossterm`, `serde` + `toml`. In-house: pcap parser, shell quoting, arg parsing, backoff. No libpcap locally. Follows the minimal-dependency policy: justify each dep, disable default features, cargo-deny.
+
+**Changed during step 1:** std threads instead of `tokio`. Each tap uses two threads (stdout reader + stderr), which is about 40 threads for 20 taps. That's fine, and it removes the largest dependency. `tokio` is banned in `deny.toml` until something needs it. Also added:
+- `rustix` (`process` feature), to signal a tap's whole process group and check euid
+- `signal-hook`, to turn Ctrl-C into a clean shutdown. Crossterm depends on it anyway.
+
+Each capture runs in its **own process group**. That way stopping a tap reaches `sh → ssh`, `sudo → tcpdump`, and so on. Because of this, a terminal's SIGINT never reaches the captures, so flowmon catches SIGINT/SIGTERM/SIGHUP itself and stops every tap before exiting (tested).
+
+Extra flags: `--no-sudo` (tcpdump has `cap_net_raw`) and `--tcpdump <path>`. sudo is skipped automatically when already root.
+
+Targets: Linux and macOS local binary.
+
+## Testing
+
+1. **Unit**: quoting (nested round-trips), pcap parser (incl. both endiannesses, nanosecond pcap), rate/state logic using a fake clock.
+2. **Replay transport**: feeds pcap files at real speed, so the UI can be developed offline.
+3. **Real tcpdump** (`just test-real`): runs as root inside a throwaway user + network namespace (`unshare -rn`). That gives real captures on a private loopback with no sudo. Linux only.
+4. **Real ssh** (`tests/ssh.rs`): each test starts its own unprivileged `sshd` on a random localhost port with throwaway keys and its own ssh config. It covers one hop, three hops via ProxyJump, awkward filters arriving byte-for-byte, and auth failures. Skipped when sshd is missing (e.g. in the nix sandbox).
+5. **Containers** (`tests/container.rs`): stand-in `docker`/`podman`/`nsenter` first on PATH, so the lookup script and its error paths run for real. Under `just test-real` a process in its own network namespace stands in for the container, and real `nsenter` + `tcpdump` must see its traffic while a host tap sees none.
+6. **Reap** (`tests/reap.rs`, its own binary because it kills every flowmon capture of the user): local and over ssh.
+7. **Integration**: `docker compose` chain (sender → relay → receiver), with `tc netem` loss/blackhole on the relay to check "stops here" and loss %.
+
+## Build order (tracer bullets)
+
+1. ✅ `local` tap: tcpdump → pcap parse → pps/bps in a plain table
+2. ✅ ratatui chain view with states + sparklines
+3. ✅ Hop chain + quoting + `flowmon plan`; ssh hops (+ retry with backoff)
+4. ✅ docker/podman nsenter hop; cleanup wrapper + `reap`
+5. Loss vs previous hop, degraded state, `check` headless mode
+6. Line taps; kubectl hops (debug + node modes); `--record`
+7. (v2) Packet matching / latency; remote helper; gauge taps
+
+## Open items
+
+- Confirm the name is free on crates.io before publishing.
+- Corporate policy on uploading a helper binary (v2).
+- Whether paths with encryption between hops make payload matching unusable (v2).

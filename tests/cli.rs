@@ -1,0 +1,222 @@
+//! End-to-end: the real binary, with a fake tcpdump that replays a fixture.
+
+mod common;
+
+use common::*;
+use std::path::Path;
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+fn flowmon(args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_flowmon"))
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn path_str(p: &Path) -> &str {
+    p.to_str().unwrap()
+}
+
+#[test]
+fn shows_a_flowing_local_tap_and_exits_after_the_duration() {
+    let fake = fake_tcpdump("e2e-flowing", &three_packets());
+
+    let started = Instant::now();
+    let out = flowmon(&[
+        "--no-sudo",
+        "--tcpdump",
+        path_str(&fake.script),
+        "--for",
+        "1",
+        "-t",
+        "local|lo|udp port 5000",
+    ]);
+
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "should exit after --for"
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let last_row = stdout
+        .lines()
+        .rev()
+        .find(|l| l.contains("local:lo"))
+        .expect(&stdout);
+    assert!(last_row.contains("flowing"), "{last_row}");
+    assert!(
+        last_row.split_whitespace().any(|w| w == "3"),
+        "total packets: {last_row}"
+    );
+
+    let args = std::fs::read_to_string(&fake.args).unwrap();
+    let args: Vec<&str> = args.lines().collect();
+    assert!(args.windows(2).any(|w| w == ["-i", "lo"]), "{args:?}");
+    assert_eq!(args.last(), Some(&"udp port 5000"));
+
+    let pid = std::fs::read_to_string(&fake.pid)
+        .unwrap()
+        .trim()
+        .to_string();
+    wait_until("capture stopped after exit", || !alive(&pid));
+}
+
+#[test]
+fn ctrl_c_stops_every_capture_before_exiting() {
+    let fake = fake_tcpdump("e2e-sigint", &three_packets());
+    let mut child = Command::new(env!("CARGO_BIN_EXE_flowmon"))
+        .args([
+            "--no-sudo",
+            "--tcpdump",
+            path_str(&fake.script),
+            "-t",
+            "local|lo|",
+        ])
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_until("capture running", || fake.pid.exists());
+    let pid = std::fs::read_to_string(&fake.pid)
+        .unwrap()
+        .trim()
+        .to_string();
+
+    Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .unwrap();
+
+    let status = child.wait().unwrap();
+    assert!(status.success() || status.code() == Some(130), "{status:?}");
+    wait_until("capture stopped after Ctrl-C", || !alive(&pid));
+}
+
+/// Run flowmon inside a pseudo-terminal (util-linux `script`), so it takes the TUI path.
+fn flowmon_in_pty(args: &str) -> Option<std::process::Child> {
+    if Command::new("script").arg("--version").output().is_err() {
+        eprintln!("skipped: util-linux `script` not available");
+        return None;
+    }
+    // A pty made from a pipe starts at 0x0; give it a real size first.
+    let cmd = format!(
+        "stty cols 120 rows 30; {} {args}",
+        env!("CARGO_BIN_EXE_flowmon")
+    );
+    Some(
+        Command::new("script")
+            .args(["-qec", &cmd, "/dev/null"])
+            .env("TERM", "xterm-256color")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap(),
+    )
+}
+
+#[test]
+fn in_a_terminal_it_draws_the_chain_view_and_q_quits_cleanly() {
+    use std::io::Write;
+    let fake = fake_tcpdump("e2e-tui", &three_packets());
+    let args = format!(
+        "--no-sudo --tcpdump {} -t 'local|lo|udp'",
+        path_str(&fake.script)
+    );
+    let Some(mut child) = flowmon_in_pty(&args) else {
+        return;
+    };
+
+    wait_until("capture running", || fake.pid.exists());
+    let pid = std::fs::read_to_string(&fake.pid)
+        .unwrap()
+        .trim()
+        .to_string();
+    std::thread::sleep(Duration::from_millis(500));
+    child.stdin.as_mut().unwrap().write_all(b"q").unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("q did not quit the TUI");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{:?}", out.status);
+    let screen = String::from_utf8_lossy(&out.stdout);
+    assert!(screen.contains("PATH:"), "chain view header in:\n{screen}");
+    assert!(screen.contains("local:lo"), "{screen}");
+    wait_until("capture stopped after quit", || !alive(&pid));
+}
+
+#[test]
+fn plan_prints_each_taps_final_command_without_starting_anything() {
+    let fake = fake_tcpdump("e2e-plan", &three_packets());
+    let tap = "ssh:jump01>ssh:vm-07|eth0|udp port 5000";
+
+    let out = flowmon(&[
+        "plan",
+        "--tcpdump",
+        path_str(&fake.script),
+        "--ssh-config",
+        "/etc/flowmon-test-ssh-config",
+        "-t",
+        tap,
+    ]);
+
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let spec: flowmon::spec::TapSpec = tap.parse().unwrap();
+    let capture = flowmon::spec::Capture {
+        tcpdump: path_str(&fake.script).into(),
+        ssh_config: Some("/etc/flowmon-test-ssh-config".into()),
+        ..Default::default()
+    };
+    let command = spec.command(&capture);
+    let script = path_str(&fake.script);
+    let expected = format!(
+        "# vm-07:eth0: on vm-07 (via jump01)\n\
+         #   sudo -n {script} -i eth0 -Q in -s 96 -U --immediate-mode -w - 'udp port 5000'\n\
+         {}\n",
+        flowmon::shell::join(command.iter().map(String::as_str))
+    );
+    assert_eq!(stdout, expected);
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!fake.pid.exists(), "plan must not start captures");
+}
+
+#[test]
+fn a_capture_dies_with_flowmon_even_when_flowmon_is_killed_outright() {
+    let fake = fake_tcpdump("e2e-sigkill", &three_packets());
+    let mut child = Command::new(env!("CARGO_BIN_EXE_flowmon"))
+        .args([
+            "--no-sudo",
+            "--tcpdump",
+            path_str(&fake.script),
+            "-t",
+            "local|lo|",
+        ])
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_until("capture running", || fake.pid.exists());
+    let pid = std::fs::read_to_string(&fake.pid)
+        .unwrap()
+        .trim()
+        .to_string();
+
+    // No chance to clean up: the capture has to notice on its own.
+    child.kill().unwrap();
+    child.wait().unwrap();
+
+    wait_until("capture stopped after SIGKILL", || !alive(&pid));
+}

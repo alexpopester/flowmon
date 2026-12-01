@@ -1,0 +1,184 @@
+use flowmon::meter::{Snapshot, TapState};
+use flowmon::view::{self, Row, ViewOptions};
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use std::time::Duration;
+
+fn snap(state: TapState, pps: f64, bps: f64) -> Snapshot {
+    Snapshot {
+        state,
+        pps,
+        bps,
+        last_seen_ago: match state {
+            TapState::Never => None,
+            _ => Some(Duration::from_millis(100)),
+        },
+        history: vec![1, 2, 3, 4, 5, 6, 7, 8, 8, 8],
+        total_packets: 0,
+        total_bytes: 0,
+        error: None,
+    }
+}
+
+fn row<'a>(name: &'a str, status: &'a Snapshot) -> Row<'a> {
+    Row {
+        name,
+        iface: "eth1",
+        filter: "udp dst port 5000",
+        status,
+    }
+}
+
+/// Render and return the screen as lines of text.
+fn render(rows: &[Row], opts: &ViewOptions) -> Vec<String> {
+    let mut terminal = Terminal::new(TestBackend::new(110, 16)).unwrap();
+    terminal.draw(|f| view::draw(f, rows, opts)).unwrap();
+    let buf = terminal.backend().buffer().clone();
+    (0..buf.area.height)
+        .map(|y| {
+            (0..buf.area.width)
+                .map(|x| buf[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect()
+}
+
+fn line_with<'a>(screen: &'a [String], needle: &str) -> &'a str {
+    screen
+        .iter()
+        .find(|l| l.contains(needle))
+        .unwrap_or_else(|| panic!("no line containing {needle:?} in:\n{}", screen.join("\n")))
+}
+
+#[test]
+fn a_flowing_tap_shows_its_rate_sparkline_and_last_seen() {
+    let s = snap(TapState::Flowing, 1200.0, 9_800_000.0);
+    let screen = render(&[row("sensor-gw", &s)], &ViewOptions::default());
+
+    let line = line_with(&screen, "sensor-gw");
+    for part in [
+        "●",
+        "eth1",
+        "udp dst port 5000",
+        "1.2k pps",
+        "9.8 Mb/s",
+        "0.1s ago",
+    ] {
+        assert!(line.contains(part), "missing {part:?} in {line:?}");
+    }
+    assert!(line.contains('█'), "sparkline peak in {line:?}");
+}
+
+#[test]
+fn chain_rows_are_joined_and_failures_explain_themselves() {
+    let a = snap(TapState::Flowing, 10.0, 8000.0);
+    let mut b = snap(TapState::Error, 0.0, 0.0);
+    b.error = Some("sudo: a password is required (exit status: 1)".into());
+    let c = snap(TapState::Never, 0.0, 0.0);
+    let screen = render(
+        &[row("fw-01", &a), row("relay-a", &b), row("ingest-01", &c)],
+        &ViewOptions::default(),
+    );
+
+    let at = |needle: &str| screen.iter().position(|l| l.contains(needle)).unwrap();
+    let (fw, relay, ingest) = (at("fw-01"), at("relay-a"), at("ingest-01"));
+    assert!(fw < relay && relay < ingest, "rows keep chain order");
+    assert!(
+        screen[fw + 1].trim_start().starts_with('│'),
+        "connector after first hop:\n{}",
+        screen.join("\n")
+    );
+
+    assert!(line_with(&screen, "relay-a").contains('✖'));
+    assert!(
+        line_with(&screen, "password is required")
+            .find("sudo")
+            .unwrap()
+            > 3,
+        "error indented under its row"
+    );
+    let ingest_line = line_with(&screen, "ingest-01");
+    assert!(
+        ingest_line.contains('○') && ingest_line.contains("never"),
+        "{ingest_line}"
+    );
+}
+
+use ratatui::style::Modifier;
+
+fn render_buffer(rows: &[Row], opts: &ViewOptions) -> ratatui::buffer::Buffer {
+    let mut terminal = Terminal::new(TestBackend::new(110, 16)).unwrap();
+    terminal.draw(|f| view::draw(f, rows, opts)).unwrap();
+    terminal.backend().buffer().clone()
+}
+
+#[test]
+fn the_selected_row_is_highlighted() {
+    let (a, b) = (
+        snap(TapState::Flowing, 1.0, 8.0),
+        snap(TapState::Flowing, 1.0, 8.0),
+    );
+    let rows = [row("first", &a), row("second", &b)];
+    let opts = ViewOptions {
+        selected: 1,
+        ..ViewOptions::default()
+    };
+
+    let buf = render_buffer(&rows, &opts);
+    let screen = render(&rows, &opts);
+    let y_of = |name: &str| screen.iter().position(|l| l.contains(name)).unwrap() as u16;
+    let reversed = |y: u16| buf[(5, y)].modifier.contains(Modifier::REVERSED);
+
+    assert!(reversed(y_of("second")));
+    assert!(!reversed(y_of("first")));
+}
+
+#[test]
+fn bytes_mode_shows_rates_in_bytes() {
+    let s = snap(TapState::Flowing, 1.0, 9_800_000.0);
+    let opts = ViewOptions {
+        bytes: true,
+        ..ViewOptions::default()
+    };
+
+    let screen = render(&[row("gw", &s)], &opts);
+
+    assert!(line_with(&screen, "gw").contains("1.2 MB/s"));
+}
+
+#[test]
+fn a_grid_path_has_no_chain_connectors() {
+    let (a, b) = (
+        snap(TapState::Flowing, 1.0, 8.0),
+        snap(TapState::Flowing, 1.0, 8.0),
+    );
+    let opts = ViewOptions {
+        grid: true,
+        ..ViewOptions::default()
+    };
+
+    let screen = render(&[row("first", &a), row("second", &b)], &opts);
+
+    assert!(
+        !screen.iter().any(|l| l.trim_start().starts_with('│')),
+        "{}",
+        screen.join("\n")
+    );
+}
+
+#[test]
+fn the_header_names_the_path_and_shows_when_paused() {
+    let s = snap(TapState::Flowing, 1.0, 8.0);
+    let opts = ViewOptions {
+        title: "telemetry-ingest".into(),
+        paused: true,
+        ..ViewOptions::default()
+    };
+
+    let screen = render(&[row("gw", &s)], &opts);
+
+    let header = &screen[0];
+    assert!(header.contains("telemetry-ingest"), "{header}");
+    assert!(header.contains("PAUSED"), "{header}");
+    assert!(header.contains("q quit"), "{header}");
+}

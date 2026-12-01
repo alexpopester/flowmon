@@ -1,0 +1,18 @@
+[package]
+name = "flowmon"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Watch many packet captures along a data path at once"
+
+# Dependency policy: every entry needs a reason. See deny.toml for banned crates.
+[dependencies]
+# ratatui org: terminal UI (widgets, layout, TestBackend for render tests) and, through
+# its `crossterm` feature, the terminal backend + key events. ~60 crates in total;
+# chosen over an in-house renderer on crossterm alone (~20) for maturity (2026-11-30).
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
+# bytecodealliance: signal a capture's whole process group; euid check. No unsafe here.
+rustix = { version = "1", default-features = false, features = ["std", "process"] }
+# vorner: catch SIGINT/SIGTERM/SIGHUP so captures are stopped before exit (crossterm
+# depends on this same crate, so it costs nothing once the TUI lands).
+signal-hook = { version = "0.3", default-features = false }
