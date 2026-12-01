@@ -82,3 +82,24 @@ fn rejects_a_record_longer_than_any_real_packet() {
 
     assert!(err.to_string().contains("corrupt"), "{err}");
 }
+
+#[test]
+fn written_packets_read_back_the_same_with_the_input_s_link_type() {
+    use common::{Endian, MAGIC_US};
+    use flowmon::pcap::{PcapStream, write_header, write_packet};
+    let input = PcapBuilder::new(MAGIC_US, Endian::Big)
+        .packet(1, 250_000, &[1, 2, 3], 60)
+        .packet(2, 0, &[4; 10], 1500)
+        .build();
+    let mut reader = PcapStream::new();
+    let packets = reader.feed(&input).unwrap();
+    let link_type = reader.link_type().expect("known after the header");
+    assert_eq!(link_type, 1);
+
+    let mut out = write_header(link_type);
+    for p in &packets {
+        out.extend(write_packet(p));
+    }
+
+    assert_eq!(PcapStream::new().feed(&out).unwrap(), packets);
+}

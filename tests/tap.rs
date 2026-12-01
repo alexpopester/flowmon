@@ -269,3 +269,68 @@ fn a_line_tap_that_fails_shows_its_error_like_any_tap() {
     wait_until("error", || tap.status().error.is_some());
     assert!(tap.status().error.unwrap().contains("tail: cannot open x"));
 }
+
+#[test]
+fn a_recorded_tap_writes_one_valid_pcap_across_restarts() {
+    use flowmon::pcap::PcapStream;
+    use flowmon::tap::TapOptions;
+    let pcap = fixture("record.pcap", &common::three_packets());
+    let out = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("record-out.pcap");
+    let _ = std::fs::remove_file(&out);
+    // Streams its three packets and exits: restarted, it streams them (and a header)
+    // again.
+    let tap = Tap::start_with(
+        argv(&["cat", pcap.to_str().unwrap()]),
+        TapOptions {
+            retry: fast_retry(),
+            record: Some(out.clone()),
+            ..TapOptions::default()
+        },
+    );
+
+    wait_until("two runs", || tap.status().total_packets >= 6);
+    drop(tap);
+    let bytes = std::fs::read(&out).unwrap();
+    let packets = PcapStream::new()
+        .feed(&bytes)
+        .expect("one valid pcap stream");
+    assert!(packets.len() >= 6, "{}", packets.len());
+    assert_eq!(packets.len() % 3, 0, "whole runs only");
+}
+
+#[test]
+fn a_recorded_line_tap_writes_its_lines() {
+    use flowmon::tap::{Stream, TapOptions};
+    let out = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("record-out.log");
+    let _ = std::fs::remove_file(&out);
+    let tap = Tap::start_with(
+        argv(&["sh", "-c", "printf 'a\\nb\\n'; exec sleep 30"]),
+        TapOptions {
+            stream: Stream::Lines,
+            record: Some(out.clone()),
+            ..TapOptions::default()
+        },
+    );
+
+    wait_until("2 lines", || tap.status().total_packets == 2);
+    drop(tap);
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), "a\nb\n");
+}
+
+#[test]
+fn a_recording_that_cannot_be_written_is_a_tap_error() {
+    use flowmon::tap::TapOptions;
+    let tap = Tap::start_with(
+        argv(&["sh", "-c", "exec sleep 30"]),
+        TapOptions {
+            record: Some("/nonexistent-dir/x.pcap".into()),
+            ..TapOptions::default()
+        },
+    );
+
+    let error = tap.status().error.expect("error straight away");
+    assert!(
+        error.contains("cannot record to /nonexistent-dir/x.pcap"),
+        "{error}"
+    );
+}

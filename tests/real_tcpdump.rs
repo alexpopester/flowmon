@@ -149,3 +149,48 @@ fn a_container_tap_sees_traffic_in_the_container_s_network_only() {
     assert_eq!(host.status().total_packets, 0, "{:?}", host.status());
     assert_eq!(host.status().error, None);
 }
+
+#[test]
+fn a_recording_reads_back_with_tcpdump_itself() {
+    if !enabled() || !rustix::process::geteuid().is_root() {
+        eprintln!("skipped: needs FLOWMON_REAL_TCPDUMP=1 and root (see `just test-real`)");
+        return;
+    }
+    let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let port = receiver.local_addr().unwrap().port();
+    let file = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("real-record.pcap");
+    let _ = std::fs::remove_file(&file);
+    let spec: TapSpec = format!("local|lo|udp dst port {port}").parse().unwrap();
+    let capture = Capture {
+        local_root: true,
+        tcpdump: tcpdump_path(),
+        ..Capture::default()
+    };
+    let tap = Tap::start_with(
+        spec.command(&capture),
+        flowmon::tap::TapOptions {
+            record: Some(file.clone()),
+            ..Default::default()
+        },
+    );
+    std::thread::sleep(Duration::from_millis(1500));
+    let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+    for _ in 0..7 {
+        sender.send_to(&[0u8; 100], ("127.0.0.1", port)).unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while tap.status().total_packets < 7 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    drop(tap);
+
+    let out = std::process::Command::new(tcpdump_path())
+        .args(["-nr"])
+        .arg(&file)
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(text.lines().count(), 7, "{text}");
+    assert!(text.lines().all(|l| l.contains(&format!(".{port}: UDP"))), "{text}");
+}

@@ -60,6 +60,12 @@ Commands are built as **argv lists**, never as strings. At each ssh boundary the
 - Named `<place>:<program>`, e.g. `web:tail` (for `sh -c` it uses the script's first word). Shown as `l/s` with the command in the filter column.
 - In a chain, loss is only computed between neighbours of the same kind. "Stops here" crosses kinds: "packets reach the VM, the app logs nothing" is the case it's for.
 
+## Recording
+
+**Implemented in step 6.** `--record <dir>` writes `<dir>/<tap>.pcap` (`.log` for line taps), with one subdirectory per path when there are several. It refuses existing files (as `--save` does).
+- A pcap recording is **re-encoded from the parsed packets**: one header (little-endian, nanosecond timestamps, the input's link type), then whole records only. A capture that restarts, or dies mid-packet, can't corrupt the file. Verified under `just test-real`, where `tcpdump -r` reads the recording back.
+- It holds headers only (snaplen 96), as the live display does. Write errors are ignored, because the live counts matter more.
+
 ## Remote cleanup
 
 **Implemented in step 4.** Every capture, local or remote, runs inside a small `sh` wrapper (`sh -c <script> flowmon-tap <capture...>`):

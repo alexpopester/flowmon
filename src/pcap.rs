@@ -93,6 +93,7 @@ pub struct PcapStream {
     buf: Vec<u8>,
     /// Known once the global header has been read.
     format: Option<Format>,
+    link_type: Option<u32>,
 }
 
 impl PcapStream {
@@ -142,6 +143,11 @@ impl PcapStream {
         Ok(packets)
     }
 
+    /// The stream's link type (1 = Ethernet), once its header has been read.
+    pub fn link_type(&self) -> Option<u32> {
+        self.link_type
+    }
+
     /// Recognise the stream format as soon as the magic number is in, so a non-pcap
     /// stream fails fast. `Ok(None)` means more bytes are needed.
     fn read_global_header(&mut self) -> Result<Option<Format>, PcapError> {
@@ -158,6 +164,32 @@ impl PcapStream {
             return Ok(None);
         }
         self.format = Some(format);
+        self.link_type = Some(format.u32(&self.buf[20..24]));
         Ok(Some(format))
     }
+}
+
+/// A pcap global header for packets written by [`write_packet`]: little-endian, with
+/// nanosecond timestamps.
+pub fn write_header(link_type: u32) -> Vec<u8> {
+    let mut h = Vec::with_capacity(GLOBAL_HEADER_LEN);
+    h.extend(MAGIC_NS.to_le_bytes());
+    h.extend(2u16.to_le_bytes()); // version 2.4
+    h.extend(4u16.to_le_bytes());
+    h.extend(0u32.to_le_bytes()); // thiszone
+    h.extend(0u32.to_le_bytes()); // sigfigs
+    h.extend(MAX_CAPTURED_LEN.to_le_bytes()); // snaplen: an upper bound is enough
+    h.extend(link_type.to_le_bytes());
+    h
+}
+
+/// One complete pcap record (see [`write_header`]).
+pub fn write_packet(p: &Packet) -> Vec<u8> {
+    let mut r = Vec::with_capacity(RECORD_HEADER_LEN + p.data.len());
+    r.extend((p.ts.as_secs() as u32).to_le_bytes());
+    r.extend(p.ts.subsec_nanos().to_le_bytes());
+    r.extend((p.data.len() as u32).to_le_bytes());
+    r.extend(p.orig_len.to_le_bytes());
+    r.extend(&p.data);
+    r
 }

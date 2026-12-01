@@ -28,12 +28,15 @@ impl Default for Retry {
 }
 
 /// How a tap runs: restart delays, and when a quiet tap counts as idle.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct TapOptions {
     pub retry: Retry,
     pub idle_after: Duration,
     /// What the command's stdout carries.
     pub stream: Stream,
+    /// Also write what is counted to this new file: one pcap across restarts (whole
+    /// packets only), or the lines.
+    pub record: Option<std::path::PathBuf>,
 }
 
 /// What a capture command writes to stdout.
@@ -52,6 +55,7 @@ impl Default for TapOptions {
             retry: Retry::default(),
             idle_after: Duration::from_secs(2),
             stream: Stream::Pcap,
+            record: None,
         }
     }
 }
@@ -154,12 +158,20 @@ impl Tap {
             stopped: false,
         }));
 
+        let recorder = match opts.record.as_deref().map(Recorder::create).transpose() {
+            Ok(r) => r,
+            Err(e) => {
+                shared.lock().unwrap().error = Some(e);
+                return Tap { shared };
+            }
+        };
+
         // The first start is synchronous, so "cannot start" shows immediately.
         match spawn(&argv) {
             Ok(child) => {
                 shared.lock().unwrap().pgid = Some(child.id());
                 let s = Arc::clone(&shared);
-                std::thread::spawn(move || supervise(argv, child, opts, &s));
+                std::thread::spawn(move || supervise(argv, child, opts, recorder, &s));
             }
             Err(e) => {
                 shared.lock().unwrap().error = Some(format!("cannot start {}: {e}", argv[0]));
@@ -188,13 +200,19 @@ impl Tap {
 
 /// Run the capture until the tap is dropped: wait for each run to end, then restart it
 /// after a growing delay (reset after a run that stayed up longer than `retry.max`).
-fn supervise(argv: Vec<String>, first: Child, opts: TapOptions, shared: &Mutex<Shared>) {
+fn supervise(
+    argv: Vec<String>,
+    first: Child,
+    opts: TapOptions,
+    mut recorder: Option<Recorder>,
+    shared: &Mutex<Shared>,
+) {
     let retry = opts.retry;
     let mut child = first;
     let mut delay = retry.initial;
     loop {
         let started = Instant::now();
-        let outcome = run(child, shared, opts.stream);
+        let outcome = run(child, shared, opts.stream, recorder.as_mut());
         if started.elapsed() > retry.max {
             delay = retry.initial;
         }
@@ -246,7 +264,12 @@ fn supervise(argv: Vec<String>, first: Child, opts: TapOptions, shared: &Mutex<S
 }
 
 /// One run: count packets until stdout ends, then work out why it ended.
-fn run(mut child: Child, shared: &Mutex<Shared>, stream: Stream) -> Outcome {
+fn run(
+    mut child: Child,
+    shared: &Mutex<Shared>,
+    stream: Stream,
+    recorder: Option<&mut Recorder>,
+) -> Outcome {
     let pgid = child.id();
     let _keep_alive = child.stdin.take();
     let stdout = child.stdout.take().unwrap();
@@ -260,9 +283,9 @@ fn run(mut child: Child, shared: &Mutex<Shared>, stream: Stream) -> Outcome {
     });
 
     let read = match stream {
-        Stream::Pcap => read_packets(stdout, shared),
+        Stream::Pcap => read_packets(stdout, shared, recorder),
         Stream::Lines => {
-            read_lines(stdout, shared);
+            read_lines(stdout, shared, recorder);
             Ok(())
         }
     };
@@ -293,15 +316,24 @@ fn run(mut child: Child, shared: &Mutex<Shared>, stream: Stream) -> Outcome {
 }
 
 /// Count stdout's complete lines into the meter until EOF. Bytes include the newline.
-fn read_lines(mut stdout: impl Read, shared: &Mutex<Shared>) {
+fn read_lines(mut stdout: impl Read, shared: &Mutex<Shared>, mut recorder: Option<&mut Recorder>) {
     let mut buf = vec![0u8; 64 * 1024];
     // Length so far of a line not yet ended by a newline.
     let mut partial: u32 = 0;
     loop {
         let n = match stdout.read(&mut buf) {
-            Ok(0) | Err(_) => return,
+            Ok(0) | Err(_) => {
+                // Don't run the next run's first line into this one's unfinished last.
+                if let Some(r) = recorder.as_deref_mut().filter(|_| partial > 0) {
+                    r.write(b"\n");
+                }
+                return;
+            }
             Ok(n) => n,
         };
+        if let Some(r) = recorder.as_deref_mut() {
+            r.write(&buf[..n]);
+        }
         let now = Instant::now();
         let mut s = shared.lock().unwrap();
         let mut start = 0;
@@ -324,7 +356,11 @@ fn newlines(chunk: &[u8]) -> impl Iterator<Item = usize> + '_ {
 }
 
 /// Feed stdout through the pcap parser into the meter until EOF.
-fn read_packets(mut stdout: impl Read, shared: &Mutex<Shared>) -> Result<(), PcapError> {
+fn read_packets(
+    mut stdout: impl Read,
+    shared: &Mutex<Shared>,
+    mut recorder: Option<&mut Recorder>,
+) -> Result<(), PcapError> {
     let mut stream = PcapStream::new();
     let mut buf = vec![0u8; 64 * 1024];
     loop {
@@ -333,10 +369,54 @@ fn read_packets(mut stdout: impl Read, shared: &Mutex<Shared>) -> Result<(), Pca
             Ok(n) => n,
         };
         let packets = stream.feed(&buf[..n])?;
+        if let Some(r) = recorder.as_deref_mut() {
+            r.write_packets(&packets, stream.link_type().unwrap_or(1));
+        }
         let now = Instant::now();
         let mut s = shared.lock().unwrap();
         for p in packets {
             s.meter.record(now, p.orig_len);
         }
+    }
+}
+
+/// Where a recorded tap writes. Write errors are ignored: the recording is a side
+/// show, and the live counts matter more.
+struct Recorder {
+    file: std::io::BufWriter<std::fs::File>,
+    header_written: bool,
+}
+
+impl Recorder {
+    fn create(path: &std::path::Path) -> Result<Recorder, String> {
+        let file = std::fs::File::create_new(path)
+            .map_err(|e| format!("cannot record to {}: {e}", path.display()))?;
+        Ok(Recorder {
+            file: std::io::BufWriter::new(file),
+            header_written: false,
+        })
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        use std::io::Write;
+        let _ = self.file.write_all(bytes);
+        let _ = self.file.flush();
+    }
+
+    /// One pcap header for the whole recording, then whole packets: a run cut off
+    /// mid-packet can't corrupt what follows.
+    fn write_packets(&mut self, packets: &[crate::pcap::Packet], link_type: u32) {
+        if packets.is_empty() {
+            return;
+        }
+        let mut out = Vec::new();
+        if !self.header_written {
+            out = crate::pcap::write_header(link_type);
+            self.header_written = true;
+        }
+        for p in packets {
+            out.extend(crate::pcap::write_packet(p));
+        }
+        self.write(&out);
     }
 }

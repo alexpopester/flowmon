@@ -30,6 +30,8 @@ usage: flowmon [plan|check|reap] [<config.toml> [<path>]] [options] [-t <tap> ..
                          before.
       --grid             ad hoc taps are not in path order: no loss or \"stops here\"
       --save <file>      also write the ad hoc taps to a new config file
+      --record <dir>     also write each tap to <dir>/<tap>.pcap (headers only: snaplen
+                         96) or <tap>.log; one subdirectory per path if several
       --for <secs>       run for this long, print the final table, and exit
       --plain            print a plain table every second instead of the full-screen view
       --no-sudo          run tcpdump directly (cap_net_raw, or logging in as root)
@@ -62,6 +64,7 @@ struct Args {
     plain: bool,
     grid: bool,
     save: Option<String>,
+    record: Option<String>,
     capture: Capture,
 }
 
@@ -75,6 +78,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         plain: false,
         grid: false,
         save: None,
+        record: None,
         capture: Capture::default(),
     };
     let mut args = args.by_ref().peekable();
@@ -111,6 +115,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--plain" => parsed.plain = true,
             "--grid" => parsed.grid = true,
             "--save" => parsed.save = Some(value(&arg)?),
+            "--record" => parsed.record = Some(value(&arg)?),
             "--no-sudo" => parsed.capture.sudo = false,
             "--tcpdump" => parsed.capture.tcpdump = value(&arg)?,
             "--ssh-config" => parsed.capture.ssh_config = Some(value(&arg)?),
@@ -251,9 +256,21 @@ fn main() -> ExitCode {
         Mode::Run | Mode::Check => {}
     }
 
+    let records = match &args.record {
+        Some(dir) => match record_files(dir, &paths) {
+            Ok(files) => files,
+            Err(e) => {
+                eprintln!("flowmon: --record: {e}");
+                return ExitCode::from(2);
+            }
+        },
+        None => vec![Vec::new(); paths.len()],
+    };
+
     let running: Vec<Running> = paths
         .into_iter()
-        .map(|path| {
+        .zip(records)
+        .map(|(path, mut records)| {
             let opts = TapOptions {
                 idle_after: path.idle_after,
                 ..TapOptions::default()
@@ -261,12 +278,20 @@ fn main() -> ExitCode {
             let taps = path
                 .taps
                 .iter()
-                .map(|t| {
+                .enumerate()
+                .map(|(i, t)| {
                     let stream = match is_line(&t.spec) {
                         true => Stream::Lines,
                         false => Stream::Pcap,
                     };
-                    Tap::start_with(t.spec.command(&args.capture), TapOptions { stream, ..opts })
+                    Tap::start_with(
+                        t.spec.command(&args.capture),
+                        TapOptions {
+                            stream,
+                            record: records.get_mut(i).map(std::mem::take),
+                            ..opts.clone()
+                        },
+                    )
                 })
                 .collect();
             Running { path, taps }
@@ -303,6 +328,47 @@ fn main() -> ExitCode {
     // Dropping the taps stops their captures.
     drop(running);
     exit
+}
+
+/// The file each tap records to, per path: `<dir>/<tap>.pcap|.log`, under a directory
+/// per path when there are several. Creates the directories; refuses existing files.
+fn record_files(dir: &str, paths: &[Path]) -> Result<Vec<Vec<std::path::PathBuf>>, String> {
+    let safe = |name: &str| -> String {
+        name.chars()
+            .map(|c| match c.is_ascii_alphanumeric() || "._-".contains(c) {
+                true => c,
+                false => '_',
+            })
+            .collect()
+    };
+    let mut all = Vec::new();
+    for path in paths {
+        let mut base = std::path::PathBuf::from(dir);
+        if paths.len() > 1 {
+            base.push(safe(&path.name));
+        }
+        std::fs::create_dir_all(&base).map_err(|e| format!("{}: {e}", base.display()))?;
+        let mut files: Vec<std::path::PathBuf> = Vec::new();
+        for tap in &path.taps {
+            let ext = if is_line(&tap.spec) { "log" } else { "pcap" };
+            let stem = safe(&tap.spec.name);
+            let mut file = base.join(format!("{stem}.{ext}"));
+            let mut n = 2;
+            while files.contains(&file) {
+                file = base.join(format!("{stem}-{n}.{ext}"));
+                n += 1;
+            }
+            if file.exists() {
+                return Err(format!(
+                    "{} already exists; not overwriting it (record to a new directory)",
+                    file.display()
+                ));
+            }
+            files.push(file);
+        }
+        all.push(files);
+    }
+    Ok(all)
 }
 
 fn is_line(spec: &TapSpec) -> bool {

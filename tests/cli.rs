@@ -514,3 +514,42 @@ fn check_counts_a_line_tap_and_flags_where_lines_stop_after_packets() {
         "{stdout}"
     );
 }
+
+#[test]
+fn record_writes_each_tap_to_a_file_named_after_it_and_never_overwrites() {
+    let script = fake_tcpdump_dead_on("record");
+    let dir = tmp("record-dir");
+    let _ = std::fs::remove_dir_all(&dir);
+    let args = [
+        "--no-sudo",
+        "--tcpdump",
+        path_str(&script),
+        "--for",
+        "1",
+        "--record",
+        path_str(&dir),
+        "-t",
+        "local|eth0|",
+        "-l",
+        "local|printf 'a\\nb\\n'; exec sleep 30",
+    ];
+
+    let out = flowmon(&args);
+
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let pcap = std::fs::read(dir.join("local_eth0.pcap")).unwrap();
+    let packets = flowmon::pcap::PcapStream::new().feed(&pcap).unwrap();
+    assert_eq!(packets.len(), 3);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("local_printf.log")).unwrap(),
+        "a\nb\n"
+    );
+
+    let again = flowmon(&args);
+    assert_eq!(again.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&again.stderr).contains("already exists"));
+}
