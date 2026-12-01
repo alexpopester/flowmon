@@ -215,3 +215,25 @@ fn dropping_a_tap_stops_its_retries() {
 
     assert_eq!(runs(&counter), after_drop);
 }
+
+#[test]
+fn the_idle_threshold_can_be_set_per_tap() {
+    use flowmon::tap::TapOptions;
+    let path = fixture("idle-after.pcap", &common::three_packets());
+    let opts = TapOptions {
+        idle_after: Duration::from_millis(300),
+        ..TapOptions::default()
+    };
+    // Streams three packets, then stays quiet.
+    let tap = Tap::start_with(
+        argv(&[
+            "sh",
+            "-c",
+            &format!("cat {}; exec sleep 30", path.display()),
+        ]),
+        opts,
+    );
+
+    wait_until("idle", || tap.status().state == TapState::Idle);
+    assert_eq!(tap.status().total_packets, 3);
+}

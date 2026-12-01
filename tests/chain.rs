@@ -102,3 +102,36 @@ fn nothing_is_marked_when_nothing_flows_or_a_gap_is_upstream() {
     let stops: Vec<bool> = gap.iter().map(|v| v.stops_here).collect();
     assert_eq!(stops, [false, true, false]);
 }
+
+#[test]
+fn a_hop_flowing_below_its_expected_rate_is_degraded() {
+    // recent_packets covers 5 s: 2500 is 500 pps.
+    let opts = ChainOptions {
+        expect_pps: vec![None, Some(1000.0), Some(400.0)],
+        ..ChainOptions::default()
+    };
+    let v = chain::analyze(
+        &[hop(Flowing, 2500), hop(Flowing, 2500), hop(Flowing, 2500)],
+        &opts,
+    );
+
+    assert!(v[1].degraded, "500 pps < 1000 expected");
+    assert!(!v[2].degraded, "500 pps >= 400 expected");
+    assert!(v[1].below_expected && !v[2].below_expected);
+}
+
+#[test]
+fn a_grid_has_no_loss_or_stops_but_still_expected_rates() {
+    let opts = ChainOptions {
+        grid: true,
+        expect_pps: vec![None, None, Some(1000.0)],
+        ..ChainOptions::default()
+    };
+    let v = chain::analyze(
+        &[hop(Flowing, 1000), hop(Never, 0), hop(Flowing, 100)],
+        &opts,
+    );
+
+    assert!(v.iter().all(|v| v.loss.is_none() && !v.stops_here), "{v:?}");
+    assert!(v[2].degraded);
+}

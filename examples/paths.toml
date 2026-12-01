@@ -1,0 +1,31 @@
+# flowmon paths: run with `flowmon examples/paths.toml` (all paths as tabs) or
+# `flowmon examples/paths.toml telemetry-ingest`. `flowmon plan <file>` prints what
+# each tap would run.
+
+# Hop chains that taps can share. Hops: local, ssh:<host> (anything ssh accepts,
+# including ~/.ssh/config aliases), docker:<container>, podman:<container>
+# (a container must be the last hop).
+[locations]
+ingest-vm = ["ssh:jump01", "ssh:vm-07"]
+ingest = ["ssh:jump01", "ssh:vm-07", "docker:ingest"]
+
+# One tab. Taps are listed in the order traffic passes them.
+[path.telemetry-ingest]
+layout = "chain"        # "chain": loss vs the tap before, "stops here". "grid": neither.
+idle_after = "2s"       # a tap that saw traffic but none for this long is idle
+degraded_drop = 0.2     # degraded when 20% fewer packets than the tap before
+taps = [
+  { name = "sensor-gw", via = "ssh:sensor-gw", iface = "eth1", filter = "udp dst port 5000" },
+  { name = "fw-01", via = "ssh:fw-01", iface = "bond0", filter = "udp dst port 5000", expect_pps = 1000 },
+  { name = "vm-07", via = "ingest-vm", iface = "ens3", filter = "udp dst port 5000" },
+  { name = "ingest", via = "ingest", iface = "eth0", filter = "udp dst port 5000" },
+]
+
+[path.admin]
+layout = "grid"
+taps = [
+  # A location alias followed by one more hop.
+  { via = ["ingest-vm", "docker:web"], iface = "eth0", filter = "tcp port 443" },
+  # `via` defaults to local; no filter captures everything.
+  { iface = "lo" },
+]

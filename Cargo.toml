@@ -13,6 +13,11 @@ description = "Watch many packet captures along a data path at once"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
 # bytecodealliance: signal a capture's whole process group; euid check. No unsafe here.
 rustix = { version = "1", default-features = false, features = ["std", "process"] }
+# dtolnay: derive for the TOML config. Already in the tree through ratatui (no new crates).
+serde = { version = "1", default-features = false, features = ["derive", "std"] }
 # vorner: catch SIGINT/SIGTERM/SIGHUP so captures are stopped before exit (crossterm
 # depends on this same crate, so it costs nothing once the TUI lands).
 signal-hook = { version = "0.3", default-features = false }
+# toml-rs: parse the config file (no writer: --save formats its few lines itself). Adds
+# toml_parser, winnow, serde_spanned, toml_datetime.
+toml = { version = "1.2", default-features = false, features = ["parse", "serde", "std"] }

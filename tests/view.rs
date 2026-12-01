@@ -194,6 +194,7 @@ fn a_degraded_hop_shows_its_loss_as_a_warning() {
             loss: Some(0.74),
             degraded: true,
             stops_here: false,
+            below_expected: false,
         },
         ..row("relay-a", &s)
     };
@@ -245,4 +246,53 @@ fn the_hop_where_the_flow_stops_says_so() {
 
     assert!(line_with(&screen, "ingest-01").contains("✖ STOPS HERE"));
     assert!(!line_with(&screen, "sensor-gw").contains("STOPS"));
+}
+
+#[test]
+fn a_hop_below_its_expected_rate_says_so() {
+    let s = snap(TapState::Flowing, 310.0, 2_500_000.0);
+    let slow = Row {
+        verdict: Verdict {
+            degraded: true,
+            below_expected: true,
+            ..Verdict::default()
+        },
+        ..row("fw-01", &s)
+    };
+    let screen = render(&[slow], &ViewOptions::default());
+
+    let line = line_with(&screen, "fw-01");
+    assert!(
+        line.contains("◐") && line.contains("⚠ below expected rate"),
+        "{line}"
+    );
+}
+
+#[test]
+fn with_several_paths_the_header_lists_them_numbered() {
+    let s = snap(TapState::Flowing, 1.0, 8.0);
+    let opts = ViewOptions {
+        title: "admin".into(),
+        tabs: vec!["telemetry-ingest".into(), "admin".into()],
+        tab: 1,
+        ..ViewOptions::default()
+    };
+    let screen = render(&[row("web", &s)], &opts);
+
+    assert!(screen[0].contains(" 1 telemetry-ingest "), "{}", screen[0]);
+    assert!(screen[0].contains(" 2 admin "), "{}", screen[0]);
+    assert!(screen[0].contains("Tab path"), "{}", screen[0]);
+
+    let single = render(
+        &[row("web", &s)],
+        &ViewOptions {
+            title: "x".into(),
+            ..ViewOptions::default()
+        },
+    );
+    assert!(
+        single[0].contains("PATH: x") && !single[0].contains("Tab"),
+        "{}",
+        single[0]
+    );
 }

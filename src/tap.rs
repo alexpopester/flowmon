@@ -27,6 +27,31 @@ impl Default for Retry {
     }
 }
 
+/// How a tap runs: restart delays, and when a quiet tap counts as idle.
+#[derive(Debug, Clone, Copy)]
+pub struct TapOptions {
+    pub retry: Retry,
+    pub idle_after: Duration,
+}
+
+impl Default for TapOptions {
+    fn default() -> Self {
+        TapOptions {
+            retry: Retry::default(),
+            idle_after: Duration::from_secs(2),
+        }
+    }
+}
+
+impl From<Retry> for TapOptions {
+    fn from(retry: Retry) -> Self {
+        TapOptions {
+            retry,
+            ..TapOptions::default()
+        }
+    }
+}
+
 /// stderr lines that mean retrying is pointless until someone fixes something.
 const FATAL: [&str; 5] = [
     "Permission denied",
@@ -103,12 +128,14 @@ impl Tap {
     /// Start `argv`, whose stdout must be a pcap stream, restarting it with the default
     /// backoff (1 s doubling to 30 s) whenever it dies.
     pub fn start(argv: Vec<String>) -> Tap {
-        Tap::start_with(argv, Retry::default())
+        Tap::start_with(argv, TapOptions::default())
     }
 
-    pub fn start_with(argv: Vec<String>, retry: Retry) -> Tap {
+    pub fn start_with(argv: Vec<String>, opts: impl Into<TapOptions>) -> Tap {
+        let opts = opts.into();
+        let retry = opts.retry;
         let shared = Arc::new(Mutex::new(Shared {
-            meter: Meter::new(Instant::now()),
+            meter: Meter::new(Instant::now()).idle_after(opts.idle_after),
             error: None,
             retry_at: None,
             pgid: None,

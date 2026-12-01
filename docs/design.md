@@ -132,6 +132,16 @@ In ad hoc tap syntax, `>` separates hops and `|` separates location / interface 
 
 ## Config (TOML)
 
+**Implemented** (between steps 5 and 6; see `examples/paths.toml`, which a test parses):
+- Paths are tabs in **file order**: toml returns tables sorted, so each path's span start gives its position. This avoids the `preserve_order` feature and indexmap.
+- `via` is a hop, a location alias, or a list mixing both (e.g. `["ingest-vm", "docker:web"]`); it defaults to `local`.
+- `name` defaults to the CLI-style `<place>:<iface>`.
+- `idle_after` takes `500ms` / `2s` / `1.5s` / `1m` / `1h`. `degraded_drop` defaults to 0.2. `expect_pps` makes a flowing tap degraded below that rate (`⚠ below expected rate`); it applies in grids too.
+- **Strict:** unknown keys are errors with line and column (`unknown field \`layuot\``). Other mistakes name the path and tap (`path p: tap 1: unknown location or hop "ingst"`). `kind = "line"` says line taps aren't supported yet.
+- CLI: `flowmon [plan|check|reap] <file> [<path>]`. `-t` taps become one more path, "ad hoc", and `--grid` applies to it. `--save <file>` writes the ad hoc taps to a new file and never overwrites; a test checks that `plan` of the saved file matches `plan` of the original taps exactly.
+- Several paths: all captures run at once. The TUI shows numbered tabs (Tab / Shift-Tab / 1–9, each tab keeps its own selection, and pausing carries over to the new tab). The plain table prints `== <path> ==` sections, and `check` prefixes names with `path/`.
+- Dependencies: `serde` (derive; already in the tree through ratatui) and `toml` (parse + serde only), which add toml_parser, winnow, serde_spanned and toml_datetime.
+
 ```toml
 [locations]
 ingest = ["ssh:jump01", "ssh:vm-07", "docker:ingest"]

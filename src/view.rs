@@ -32,6 +32,9 @@ pub struct ViewOptions {
     pub grid: bool,
     /// The display is frozen (taps keep counting underneath).
     pub paused: bool,
+    /// All paths, when there is more than one, and which is shown.
+    pub tabs: Vec<String>,
+    pub tab: usize,
 }
 
 const SPARKS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
@@ -46,16 +49,33 @@ pub fn draw(frame: &mut Frame, rows: &[Row], opts: &ViewOptions) {
     ])
     .areas(area);
 
-    let mut title = vec![Span::styled(
-        format!(" PATH: {}", opts.title),
-        Style::new().add_modifier(Modifier::BOLD),
-    )];
+    let mut title = if opts.tabs.len() > 1 {
+        let mut spans = vec![Span::raw(" PATH:")];
+        for (i, name) in opts.tabs.iter().enumerate() {
+            let style = match i == opts.tab {
+                true => Style::new().add_modifier(Modifier::BOLD | Modifier::REVERSED),
+                false => Style::new().fg(Color::DarkGray),
+            };
+            spans.push(Span::raw(" "));
+            spans.push(Span::styled(format!(" {} {name} ", i + 1), style));
+        }
+        spans
+    } else {
+        vec![Span::styled(
+            format!(" PATH: {}", opts.title),
+            Style::new().add_modifier(Modifier::BOLD),
+        )]
+    };
     if opts.paused {
         title.push(Span::styled("  ⏸ PAUSED", Style::new().fg(Color::Yellow)));
     }
     frame.render_widget(Paragraph::new(Line::from(title)), header);
+    let keys = match opts.tabs.len() > 1 {
+        true => format!("Tab path  {KEYS}"),
+        false => KEYS.to_string(),
+    };
     frame.render_widget(
-        Paragraph::new(KEYS)
+        Paragraph::new(keys)
             .alignment(Alignment::Right)
             .style(Style::new().fg(Color::DarkGray)),
         header,
@@ -118,15 +138,17 @@ fn body_lines<'a>(rows: &[Row], opts: &ViewOptions) -> Vec<Line<'a>> {
 
 /// Loss and "stops here", after the row.
 fn note<'a>(v: &Verdict) -> Span<'a> {
-    let loss = v.loss.and_then(fmt::loss);
-    match (v.stops_here, v.degraded, loss) {
-        (true, _, _) => Span::styled(
+    if v.stops_here {
+        return Span::styled(
             "  ✖ STOPS HERE",
             Style::new().fg(Color::Red).add_modifier(Modifier::BOLD),
-        ),
-        (false, true, Some(l)) => Span::styled(format!("  ⚠ {l}"), Style::new().fg(Color::Yellow)),
-        (false, false, Some(l)) => Span::styled(format!("  {l}"), Style::new().fg(Color::DarkGray)),
-        _ => Span::raw(""),
+        );
+    }
+    let text = fmt::verdict_note(v);
+    match (text.is_empty(), v.degraded) {
+        (true, _) => Span::raw(""),
+        (false, true) => Span::styled(format!("  ⚠ {text}"), Style::new().fg(Color::Yellow)),
+        (false, false) => Span::styled(format!("  {text}"), Style::new().fg(Color::DarkGray)),
     }
 }
 

@@ -325,12 +325,23 @@ impl FromStr for TapSpec {
             .split('>')
             .map(|h| h.trim().parse())
             .collect::<Result<_, _>>()?;
+        TapSpec::new(via, iface, filter, None).map_err(|e| SpecError(format!("tap {s:?}: {e}")))
+    }
+}
+
+impl TapSpec {
+    /// A tap from its parts. Without a name, it is named `<place>:<iface>`, the place
+    /// being the container or the last host.
+    pub fn new(
+        via: Vec<Hop>,
+        iface: String,
+        filter: String,
+        name: Option<String>,
+    ) -> Result<TapSpec, SpecError> {
         if let Some(i) = via.iter().position(|h| matches!(h, Hop::Container(..)))
             && i + 1 != via.len()
         {
-            return Err(SpecError(format!(
-                "tap {s:?}: a container hop must be the last hop"
-            )));
+            return Err(SpecError("a container hop must be the last hop".into()));
         }
         let mut spec = TapSpec {
             name: String::new(),
@@ -338,11 +349,16 @@ impl FromStr for TapSpec {
             iface,
             filter,
         };
-        let place = match spec.via.last() {
-            Some(Hop::Container(_, name)) => name.as_str(),
-            _ => spec.location(),
+        spec.name = match name {
+            Some(name) => name,
+            None => {
+                let place = match spec.via.last() {
+                    Some(Hop::Container(_, name)) => name.as_str(),
+                    _ => spec.location(),
+                };
+                format!("{place}:{}", spec.iface)
+            }
         };
-        spec.name = format!("{place}:{}", spec.iface);
         Ok(spec)
     }
 }
@@ -371,6 +387,17 @@ impl FromStr for Hop {
                 }
             }
             _ => Err(SpecError(format!("unknown or unsupported hop {s:?}"))),
+        }
+    }
+}
+
+/// The same form it is parsed from.
+impl std::fmt::Display for Hop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Hop::Local => f.write_str("local"),
+            Hop::Ssh(dest) => write!(f, "ssh:{dest}"),
+            Hop::Container(runtime, name) => write!(f, "{}:{name}", runtime.command()),
         }
     }
 }

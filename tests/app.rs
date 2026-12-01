@@ -78,3 +78,55 @@ fn pausing_freezes_what_is_shown_while_live_values_move_on() {
     app.handle_key(key(KeyCode::Char('p')));
     assert_eq!(totals(app.shown(frame(4))), [4]);
 }
+
+fn tabs() -> App {
+    App::with_tabs(vec![("a".into(), 3), ("b".into(), 2), ("c".into(), 1)])
+}
+
+#[test]
+fn tab_and_number_keys_switch_paths() {
+    let mut app = tabs();
+    assert_eq!(app.tab(), 0);
+    assert_eq!(app.view_options().tabs, ["a", "b", "c"]);
+
+    app.handle_key(key(KeyCode::Tab));
+    assert_eq!((app.tab(), app.view_options().title.as_str()), (1, "b"));
+    app.handle_key(key(KeyCode::Tab));
+    app.handle_key(key(KeyCode::Tab));
+    assert_eq!(app.tab(), 0, "wraps around");
+    app.handle_key(key(KeyCode::BackTab));
+    assert_eq!(app.tab(), 2);
+    app.handle_key(key(KeyCode::Char('2')));
+    assert_eq!(app.tab(), 1);
+    app.handle_key(key(KeyCode::Char('9')));
+    assert_eq!(app.tab(), 1, "no such path");
+}
+
+#[test]
+fn each_path_keeps_its_own_selection() {
+    let mut app = tabs();
+    app.handle_key(key(KeyCode::Down));
+    app.handle_key(key(KeyCode::Down));
+    app.handle_key(key(KeyCode::Tab));
+    assert_eq!(app.view_options().selected, 0);
+    app.handle_key(key(KeyCode::Down));
+    app.handle_key(key(KeyCode::Down));
+    assert_eq!(app.view_options().selected, 1, "path b has 2 taps");
+
+    app.handle_key(key(KeyCode::BackTab));
+    assert_eq!(app.view_options().selected, 2);
+}
+
+#[test]
+fn switching_paths_while_paused_freezes_the_new_path() {
+    let mut app = tabs();
+    let t0 = Instant::now();
+    let frame = |n: usize| vec![Meter::new(t0).snapshot(t0); n];
+    app.handle_key(key(KeyCode::Char('p')));
+    assert_eq!(app.shown(frame(3)).len(), 3);
+
+    app.handle_key(key(KeyCode::Tab));
+
+    assert_eq!(app.shown(frame(2)).len(), 2, "path b's frame, not a's");
+    assert!(app.view_options().paused);
+}

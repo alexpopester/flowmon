@@ -59,3 +59,12 @@ pub fn loss(fraction: f64) -> Option<String> {
     let percent = (fraction * 100.0).round();
     (percent >= 1.0).then(|| format!("−{percent}%"))
 }
+
+/// Loss and rate remarks for a hop ("−74%", "below expected rate"), or "".
+pub fn verdict_note(v: &crate::chain::Verdict) -> String {
+    let mut parts: Vec<String> = v.loss.and_then(loss).into_iter().collect();
+    if v.below_expected {
+        parts.push("below expected rate".into());
+    }
+    parts.join(", ")
+}

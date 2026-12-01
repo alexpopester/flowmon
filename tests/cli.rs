@@ -294,3 +294,177 @@ fn check_fails_and_names_the_hop_where_the_flow_stops() {
         "{stdout}"
     );
 }
+
+fn write_config(name: &str, text: &str) -> std::path::PathBuf {
+    let path = tmp(&format!("{name}.toml"));
+    std::fs::write(&path, text).unwrap();
+    path
+}
+
+const TWO_PATHS: &str = r#"
+[locations]
+here = "local"
+
+[path.ingest]
+taps = [
+  { name = "edge", via = "here", iface = "eth0", filter = "udp port 5000" },
+  { name = "relay", via = "here", iface = "dead", filter = "udp port 5000" },
+]
+
+[path.admin]
+layout = "grid"
+taps = [{ name = "ssh-in", iface = "eth1", filter = "tcp port 22" }]
+"#;
+
+#[test]
+fn a_config_file_runs_all_its_paths_by_their_names() {
+    let script = fake_tcpdump_dead_on("cfg-all");
+    let config = write_config("cfg-all", TWO_PATHS);
+
+    let out = flowmon(&[
+        path_str(&config),
+        "--no-sudo",
+        "--tcpdump",
+        path_str(&script),
+        "--for",
+        "1",
+    ]);
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let last = &stdout[stdout.rfind("== ingest ==").expect(&stdout)..];
+    assert!(last.contains("== admin =="), "{last}");
+    let relay = last.lines().find(|l| l.starts_with("relay")).expect(last);
+    assert!(relay.contains("STOPS HERE"), "{relay}");
+    let ssh = last.lines().find(|l| l.starts_with("ssh-in")).expect(last);
+    assert!(ssh.contains("flowing"), "{ssh}");
+}
+
+#[test]
+fn check_can_run_a_single_path_of_a_config() {
+    let script = fake_tcpdump_dead_on("cfg-one");
+    let config = write_config("cfg-one", TWO_PATHS);
+    let run = |path: &str| {
+        flowmon(&[
+            "check",
+            path_str(&config),
+            path,
+            "--no-sudo",
+            "--tcpdump",
+            path_str(&script),
+            "--for",
+            "1",
+        ])
+    };
+
+    let admin = run("admin");
+    let stdout = String::from_utf8_lossy(&admin.stdout);
+    assert!(admin.status.success(), "{stdout}");
+    assert!(!stdout.contains("edge"), "only the admin path: {stdout}");
+
+    let ingest = run("ingest");
+    let stdout = String::from_utf8_lossy(&ingest.stdout);
+    assert_eq!(ingest.status.code(), Some(1), "{stdout}");
+    assert!(
+        stdout.contains("FAIL: relay never (flow stops here)"),
+        "{stdout}"
+    );
+
+    let missing = run("nope");
+    let stderr = String::from_utf8_lossy(&missing.stderr);
+    assert_eq!(missing.status.code(), Some(2));
+    assert!(
+        stderr.contains("no path \"nope\"") && stderr.contains("ingest, admin"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn a_bad_config_names_the_file_and_the_problem() {
+    let config = write_config(
+        "cfg-bad",
+        "[path.p]\ntaps = [{ via = \"ingst\", iface = \"eth0\" }]\n",
+    );
+
+    let out = flowmon(&["plan", path_str(&config)]);
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        stderr.contains("cfg-bad.toml") && stderr.contains("ingst"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn saved_ad_hoc_taps_plan_exactly_like_the_originals() {
+    let saved = tmp("cfg-saved.toml");
+    let _ = std::fs::remove_file(&saved);
+    let taps = [
+        "-t",
+        "ssh:jump01>ssh:vm-07|eth0|udp port 5000",
+        "-t",
+        "docker:ingest|eth0|",
+    ];
+    let plan = |args: &[&str]| {
+        let out = flowmon(&[&["plan"], args].concat());
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    let original = plan(&[&["--save", path_str(&saved)], &taps[..]].concat());
+
+    assert_eq!(plan(&[path_str(&saved)]), original);
+    // Never overwrites.
+    let again = flowmon(&[&["plan", "--save", path_str(&saved)], &taps[..]].concat());
+    assert_eq!(again.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&again.stderr).contains("already exists"));
+}
+
+#[test]
+fn in_a_terminal_tab_switches_between_a_config_s_paths() {
+    use std::io::Write;
+    let script = fake_tcpdump_dead_on("cfg-tui");
+    let config = write_config("cfg-tui", TWO_PATHS);
+    let args = format!(
+        "{} --no-sudo --tcpdump {}",
+        path_str(&config),
+        path_str(&script)
+    );
+    let Some(mut child) = flowmon_in_pty(&args) else {
+        return;
+    };
+
+    std::thread::sleep(Duration::from_millis(700));
+    let stdin = child.stdin.as_mut().unwrap();
+    stdin.write_all(b"\t").unwrap();
+    std::thread::sleep(Duration::from_millis(700));
+    stdin.write_all(b"q").unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("q did not quit the TUI");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let screen = String::from_utf8_lossy(&child.wait_with_output().unwrap().stdout).to_string();
+    assert!(
+        screen.contains("1 ingest") && screen.contains("2 admin"),
+        "{screen}"
+    );
+    assert!(screen.contains("edge"), "first path drawn: {screen}");
+    assert!(
+        screen.contains("ssh-in"),
+        "second path drawn after Tab: {screen}"
+    );
+}

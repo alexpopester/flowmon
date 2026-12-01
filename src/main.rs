@@ -1,8 +1,9 @@
 use flowmon::app::App;
 use flowmon::chain::{self, ChainOptions, Verdict};
+use flowmon::config::{self, Config, Layout, Path, PathTap};
 use flowmon::meter::{Snapshot, TapState};
 use flowmon::spec::{Capture, TapSpec};
-use flowmon::tap::Tap;
+use flowmon::tap::{Tap, TapOptions};
 use flowmon::view::{self, Row};
 use flowmon::{fmt, shell};
 use ratatui::crossterm::event::{self, Event, KeyEventKind};
@@ -14,14 +15,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const USAGE: &str = "\
-usage: flowmon [plan|check|reap] [options] -t <tap> [-t <tap> ...]
+usage: flowmon [plan|check|reap] [<config.toml> [<path>]] [options] [-t <tap> ...]
 
-  -t, --tap <spec>       <hops>|<iface>|<filter>, hops joined by '>', e.g.
+  <config.toml>          paths of taps (all of them, as tabs, unless <path> names one);
+                         see docs/design.md for the format
+  -t, --tap <spec>       an ad hoc tap: <hops>|<iface>|<filter>, hops joined by '>', e.g.
                          'local|eth0|udp port 5000'  'ssh:jump01>ssh:vm-07|eth0|udp'
                          hops: local, ssh:<host>, docker:<ctr>, podman:<ctr> (last;
                          captures in the container's network from its host)
-                         Taps are a path in order: loss is shown against the tap before.
-      --grid             taps are not in path order: no loss or \"stops here\"
+                         Ad hoc taps are a path in order: loss is shown against the tap
+                         before.
+      --grid             ad hoc taps are not in path order: no loss or \"stops here\"
+      --save <file>      also write the ad hoc taps to a new config file
       --for <secs>       run for this long, print the final table, and exit
       --plain            print a plain table every second instead of the full-screen view
       --no-sudo          run tcpdump directly (cap_net_raw, or logging in as root)
@@ -47,20 +52,26 @@ enum Mode {
 
 struct Args {
     mode: Mode,
+    config: Option<String>,
+    path: Option<String>,
     taps: Vec<TapSpec>,
     duration: Option<Duration>,
     plain: bool,
     grid: bool,
+    save: Option<String>,
     capture: Capture,
 }
 
 fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut parsed = Args {
         mode: Mode::Run,
+        config: None,
+        path: None,
         taps: Vec::new(),
         duration: None,
         plain: false,
         grid: false,
+        save: None,
         capture: Capture::default(),
     };
     let mut args = args.by_ref().peekable();
@@ -90,16 +101,17 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             }
             "--plain" => parsed.plain = true,
             "--grid" => parsed.grid = true,
+            "--save" => parsed.save = Some(value(&arg)?),
             "--no-sudo" => parsed.capture.sudo = false,
             "--tcpdump" => parsed.capture.tcpdump = value(&arg)?,
             "--ssh-config" => parsed.capture.ssh_config = Some(value(&arg)?),
             "--dry-run" => parsed.mode = Mode::Plan,
             "-h" | "--help" => return Err(String::new()),
-            other => return Err(format!("unknown argument {other:?}")),
+            other if other.starts_with('-') => return Err(format!("unknown argument {other:?}")),
+            _ if parsed.config.is_none() => parsed.config = Some(arg),
+            _ if parsed.path.is_none() => parsed.path = Some(arg),
+            other => return Err(format!("unexpected argument {other:?}")),
         }
-    }
-    if parsed.taps.is_empty() {
-        return Err("no taps given".into());
     }
     if parsed.mode == Mode::Check && parsed.duration.is_none() {
         parsed.duration = Some(Duration::from_secs(10));
@@ -107,34 +119,142 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     Ok(parsed)
 }
 
-type Taps = Vec<(TapSpec, Tap)>;
+/// The paths to show: from the config file (all, or the one named), then the ad hoc
+/// taps as one more. Writes `--save` first.
+fn load_paths(args: &Args) -> Result<Vec<Path>, String> {
+    let mut paths = Vec::new();
+    if let Some(file) = &args.config {
+        let text = std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
+        let config = Config::parse(&text).map_err(|e| format!("{file}: {e}"))?;
+        match &args.path {
+            None => paths = config.paths,
+            Some(name) => {
+                let names: Vec<&str> = config.paths.iter().map(|p| p.name.as_str()).collect();
+                let path = config
+                    .paths
+                    .iter()
+                    .find(|p| &p.name == name)
+                    .ok_or(format!(
+                        "{file}: no path {name:?} (it has: {})",
+                        names.join(", ")
+                    ))?;
+                paths.push(path.clone());
+            }
+        }
+    }
+    if let Some(file) = &args.save {
+        if args.taps.is_empty() {
+            return Err("--save needs ad hoc taps (-t)".into());
+        }
+        save(file, &args.taps)?;
+    }
+    if !args.taps.is_empty() {
+        paths.push(Path {
+            name: "ad hoc".into(),
+            layout: if args.grid {
+                Layout::Grid
+            } else {
+                Layout::Chain
+            },
+            idle_after: config::DEFAULT_IDLE_AFTER,
+            degraded_drop: config::DEFAULT_DEGRADED_DROP,
+            taps: args
+                .taps
+                .iter()
+                .map(|spec| PathTap {
+                    spec: spec.clone(),
+                    expect_pps: None,
+                })
+                .collect(),
+        });
+    }
+    if paths.iter().all(|p| p.taps.is_empty()) {
+        return Err("no taps given (a config file, or -t)".into());
+    }
+    Ok(paths)
+}
+
+/// Write `taps` to a new config file; never overwrites one.
+fn save(file: &str, taps: &[TapSpec]) -> Result<(), String> {
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(file)
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::AlreadyExists => {
+                format!("--save: {file} already exists; not overwriting it")
+            }
+            _ => format!("--save: {file}: {e}"),
+        })?;
+    f.write_all(config::to_toml("ad-hoc", taps).as_bytes())
+        .map_err(|e| format!("--save: {file}: {e}"))?;
+    eprintln!("flowmon: saved {} taps to {file}", taps.len());
+    Ok(())
+}
+
+/// A path whose captures are running.
+struct Running {
+    path: Path,
+    taps: Vec<Tap>,
+}
+
+impl Running {
+    fn statuses(&self) -> Vec<Snapshot> {
+        self.taps.iter().map(Tap::status).collect()
+    }
+
+    fn verdicts(&self, statuses: &[Snapshot]) -> Vec<Verdict> {
+        let opts = ChainOptions {
+            degraded_drop: self.path.degraded_drop,
+            grid: self.path.layout == Layout::Grid,
+            expect_pps: self.path.taps.iter().map(|t| t.expect_pps).collect(),
+            ..ChainOptions::default()
+        };
+        chain::analyze(statuses, &opts)
+    }
+}
 
 fn main() -> ExitCode {
-    let args = match parse_args(std::env::args().skip(1)) {
-        Ok(a) => a,
+    let paths = match parse_args(std::env::args().skip(1)).and_then(|a| {
+        let paths = load_paths(&a)?;
+        Ok((a, paths))
+    }) {
+        Ok(ok) => ok,
         Err(e) if e.is_empty() => {
             println!("{USAGE}");
             return ExitCode::SUCCESS;
         }
         Err(e) => {
-            eprintln!("flowmon: {e}\n\n{USAGE}");
+            eprintln!("flowmon: {e}\n\nRun `flowmon --help` for usage.");
             return ExitCode::from(2);
         }
     };
+    let (args, paths) = paths;
 
     match args.mode {
-        Mode::Reap => return reap(&args),
+        Mode::Reap => return reap(&paths, &args.capture),
         Mode::Plan => {
-            plan(&args);
+            plan(&paths, &args.capture);
             return ExitCode::SUCCESS;
         }
         Mode::Run | Mode::Check => {}
     }
 
-    let taps: Taps = args
-        .taps
-        .iter()
-        .map(|spec| (spec.clone(), Tap::start(spec.command(&args.capture))))
+    let running: Vec<Running> = paths
+        .into_iter()
+        .map(|path| {
+            let opts = TapOptions {
+                idle_after: path.idle_after,
+                ..TapOptions::default()
+            };
+            let taps = path
+                .taps
+                .iter()
+                .map(|t| Tap::start_with(t.spec.command(&args.capture), opts))
+                .collect();
+            Running { path, taps }
+        })
         .collect();
 
     // Captures run in their own process groups, so a terminal Ctrl-C never reaches
@@ -150,67 +270,76 @@ fn main() -> ExitCode {
         && args.duration.is_none()
         && std::io::stdout().is_terminal();
     let (interrupted, last) = if tui {
-        (run_tui(&taps, &stop, args.grid), Vec::new())
+        (run_tui(&running, &stop), Vec::new())
     } else {
         // A check reports once, at the end.
         let every_second = args.mode != Mode::Check;
-        run_plain(&taps, &stop, args.duration, args.grid, every_second)
+        run_plain(&running, &stop, args.duration, every_second)
     };
 
-    // Dropping the taps stops their captures.
-    drop(taps);
-    if interrupted {
+    let exit = if interrupted {
         ExitCode::from(130)
     } else if args.mode == Mode::Check {
-        check_summary(&args.taps, &last, args.grid)
+        check_summary(&running, &last)
     } else {
         ExitCode::SUCCESS
-    }
+    };
+    // Dropping the taps stops their captures.
+    drop(running);
+    exit
 }
 
-fn plan(args: &Args) {
-    for spec in &args.taps {
-        let command = spec.command(&args.capture);
-        let summary = spec.summary(&args.capture);
-        let (place, what) = summary.split_once('\n').unwrap_or((&summary, ""));
-        println!("# {}: {place}", spec.name);
-        println!("#   {what}");
-        println!("{}", shell::join(command.iter().map(String::as_str)));
-    }
+fn all_taps(paths: &[Path]) -> impl Iterator<Item = &TapSpec> {
+    paths.iter().flat_map(|p| p.taps.iter().map(|t| &t.spec))
 }
 
-/// What the chain says about each tap; nothing for a grid.
-fn verdicts(statuses: &[Snapshot], grid: bool) -> Vec<Verdict> {
-    if grid {
-        vec![Verdict::default(); statuses.len()]
-    } else {
-        chain::analyze(statuses, &ChainOptions::default())
+fn plan(paths: &[Path], capture: &Capture) {
+    for path in paths {
+        if paths.len() > 1 {
+            println!("## {}", path.name);
+        }
+        for tap in &path.taps {
+            let spec = &tap.spec;
+            let command = spec.command(capture);
+            let summary = spec.summary(capture);
+            let (place, what) = summary.split_once('\n').unwrap_or((&summary, ""));
+            println!("# {}: {place}", spec.name);
+            println!("#   {what}");
+            println!("{}", shell::join(command.iter().map(String::as_str)));
+        }
     }
 }
 
 /// A line saying whether every tap was flowing at the end; exit 1 if not. Degraded
 /// hops are reported but don't fail the check: loss is an estimate.
-fn check_summary(specs: &[TapSpec], statuses: &[Snapshot], grid: bool) -> ExitCode {
-    let verdicts = verdicts(statuses, grid);
+fn check_summary(running: &[Running], last: &[Vec<Snapshot>]) -> ExitCode {
     let mut failed = Vec::new();
     let mut warned = Vec::new();
-    for ((spec, s), v) in specs.iter().zip(statuses).zip(&verdicts) {
-        if s.state != TapState::Flowing {
-            let mut what = format!("{} {}", spec.name, fmt::state_label(s.state));
-            if v.stops_here {
-                what += " (flow stops here)";
+    let mut count = 0;
+    for (r, statuses) in running.iter().zip(last) {
+        let verdicts = r.verdicts(statuses);
+        for ((tap, s), v) in r.path.taps.iter().zip(statuses).zip(&verdicts) {
+            count += 1;
+            let name = match running.len() > 1 {
+                true => format!("{}/{}", r.path.name, tap.spec.name),
+                false => tap.spec.name.clone(),
+            };
+            if s.state != TapState::Flowing {
+                let mut what = format!("{name} {}", fmt::state_label(s.state));
+                if v.stops_here {
+                    what += " (flow stops here)";
+                }
+                failed.push(what);
+            } else if v.degraded {
+                warned.push(format!("{name} degraded ({})", fmt::verdict_note(v)));
             }
-            failed.push(what);
-        } else if v.degraded {
-            let loss = v.loss.and_then(fmt::loss).unwrap_or_default();
-            warned.push(format!("{} degraded ({loss})", spec.name));
         }
     }
     if !warned.is_empty() {
         println!("WARN: {}", warned.join(", "));
     }
     if failed.is_empty() {
-        println!("OK: all {} taps flowing", specs.len());
+        println!("OK: all {count} taps flowing");
         ExitCode::SUCCESS
     } else {
         println!("FAIL: {}", failed.join(", "));
@@ -219,11 +348,11 @@ fn check_summary(specs: &[TapSpec], statuses: &[Snapshot], grid: bool) -> ExitCo
 }
 
 /// Run each distinct location's reap command, and say what happened there.
-fn reap(args: &Args) -> ExitCode {
+fn reap(paths: &[Path], capture: &Capture) -> ExitCode {
     let mut done: Vec<Vec<String>> = Vec::new();
     let mut failed = false;
-    for spec in &args.taps {
-        let cmd = spec.reap_command(&args.capture);
+    for spec in all_taps(paths) {
+        let cmd = spec.reap_command(capture);
         if done.contains(&cmd) {
             continue;
         }
@@ -254,29 +383,37 @@ fn reap(args: &Args) -> ExitCode {
 }
 
 /// Full-screen view until `q`. Returns whether it was stopped by a signal.
-fn run_tui(taps: &Taps, stop: &AtomicBool, grid: bool) -> bool {
+fn run_tui(running: &[Running], stop: &AtomicBool) -> bool {
     let mut terminal = ratatui::init();
-    let mut app = App::new("ad hoc", taps.len());
+    let mut app = App::with_tabs(
+        running
+            .iter()
+            .map(|r| (r.path.name.clone(), r.taps.len()))
+            .collect(),
+    );
     let interrupted = loop {
         if stop.load(Ordering::Relaxed) {
             break true;
         }
-        let shown = app.shown(taps.iter().map(|(_, t)| t.status()).collect());
-        let verdicts = verdicts(&shown, grid);
-        let rows: Vec<Row> = taps
+        let r = &running[app.tab()];
+        let shown = app.shown(r.statuses());
+        let verdicts = r.verdicts(&shown);
+        let rows: Vec<Row> = r
+            .path
+            .taps
             .iter()
             .zip(&shown)
             .zip(verdicts)
-            .map(|(((spec, _), status), verdict)| Row {
-                name: &spec.name,
-                iface: &spec.iface,
-                filter: &spec.filter,
+            .map(|((tap, status), verdict)| Row {
+                name: &tap.spec.name,
+                iface: &tap.spec.iface,
+                filter: &tap.spec.filter,
                 status,
                 verdict,
             })
             .collect();
         let mut opts = app.view_options();
-        opts.grid = grid;
+        opts.grid = r.path.layout == Layout::Grid;
         if terminal.draw(|f| view::draw(f, &rows, &opts)).is_err() {
             break false;
         }
@@ -294,15 +431,14 @@ fn run_tui(taps: &Taps, stop: &AtomicBool, grid: bool) -> bool {
     interrupted
 }
 
-/// A plain table every second (and once more at the end of `duration`). Returns
-/// whether it was stopped by a signal, and the statuses last printed.
+/// Plain tables every second (and once more at the end of `duration`). Returns
+/// whether it was stopped by a signal, and the statuses last printed, per path.
 fn run_plain(
-    taps: &Taps,
+    running: &[Running],
     stop: &AtomicBool,
     duration: Option<Duration>,
-    grid: bool,
     every_second: bool,
-) -> (bool, Vec<Snapshot>) {
+) -> (bool, Vec<Vec<Snapshot>>) {
     let started = Instant::now();
     let mut next_print = started;
     let mut last = Vec::new();
@@ -313,8 +449,13 @@ fn run_plain(
         let now = Instant::now();
         let finished = duration.is_some_and(|d| now >= started + d);
         if (every_second && now >= next_print) || finished {
-            last = taps.iter().map(|(_, t)| t.status()).collect();
-            print_table(taps, &last, grid);
+            last = running.iter().map(Running::statuses).collect();
+            for (r, statuses) in running.iter().zip(&last) {
+                if running.len() > 1 {
+                    println!("== {} ==", r.path.name);
+                }
+                print_table(r, statuses);
+            }
             next_print += Duration::from_secs(1);
         }
         if finished {
@@ -324,10 +465,12 @@ fn run_plain(
     }
 }
 
-fn print_table(taps: &Taps, statuses: &[Snapshot], grid: bool) {
-    let width = taps
+fn print_table(r: &Running, statuses: &[Snapshot]) {
+    let width = r
+        .path
+        .taps
         .iter()
-        .map(|(s, _)| s.name.len())
+        .map(|t| t.spec.name.len())
         .max()
         .unwrap_or(0)
         .max(4);
@@ -335,20 +478,19 @@ fn print_table(taps: &Taps, statuses: &[Snapshot], grid: bool) {
         "{:width$}  {:8}  {:>9}  {:>11}  {:>9}  {:>10}  NOTE",
         "NAME", "STATE", "PPS", "RATE", "LAST", "PACKETS"
     );
-    let verdicts = verdicts(statuses, grid);
-    for (((spec, _), s), v) in taps.iter().zip(statuses).zip(&verdicts) {
+    let verdicts = r.verdicts(statuses);
+    for ((tap, s), v) in r.path.taps.iter().zip(statuses).zip(&verdicts) {
         let state = match v.degraded {
             true => "degraded",
             false => fmt::state_label(s.state),
         };
-        let note = match (v.stops_here, v.loss.and_then(fmt::loss)) {
-            (true, _) => "STOPS HERE".to_string(),
-            (false, Some(loss)) => loss,
-            (false, None) => String::new(),
+        let note = match v.stops_here {
+            true => "STOPS HERE".to_string(),
+            false => fmt::verdict_note(v),
         };
         println!(
             "{:width$}  {:8}  {:>9}  {:>11}  {:>9}  {:>10}  {note}",
-            spec.name,
+            tap.spec.name,
             state,
             fmt::count(s.pps),
             fmt::rate(s.bps, false),

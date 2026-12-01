@@ -1,14 +1,19 @@
-//! What a chain of taps says as a whole: how much is lost between neighbouring hops,
-//! and where the flow stops. Pure: snapshots in, verdicts out.
+//! What a path of taps says as a whole: how much is lost between neighbouring hops,
+//! where the flow stops, and which taps run below their expected rate. Pure:
+//! snapshots in, verdicts out.
 
-use crate::meter::{Snapshot, TapState};
+use crate::meter::{RECENT_SECS, Snapshot, TapState};
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ChainOptions {
     /// A hop is degraded when it sees this fraction less than the hop before it.
     pub degraded_drop: f64,
     /// Below this many recent packets upstream, a loss figure would be noise.
     pub min_packets: u64,
+    /// The taps are unrelated, not hops in order: no loss and no "stops here".
+    pub grid: bool,
+    /// Per tap (by index; missing means none): degraded when flowing below this rate.
+    pub expect_pps: Vec<Option<f64>>,
 }
 
 impl Default for ChainOptions {
@@ -16,6 +21,8 @@ impl Default for ChainOptions {
         ChainOptions {
             degraded_drop: 0.2,
             min_packets: 10,
+            grid: false,
+            expect_pps: Vec::new(),
         }
     }
 }
@@ -26,8 +33,11 @@ pub struct Verdict {
     /// this hop sees more). An estimate: only meaningful when neighbouring taps'
     /// filters select the same traffic.
     pub loss: Option<f64>,
-    /// Flowing, but losing more than `degraded_drop` since the previous hop.
+    /// Flowing, but losing more than `degraded_drop` since the previous hop, or below
+    /// its expected rate.
     pub degraded: bool,
+    /// Flowing below its expected rate.
+    pub below_expected: bool,
     /// The first hop not flowing, while every hop before it is.
     pub stops_here: bool,
 }
@@ -39,13 +49,23 @@ pub fn analyze(hops: &[Snapshot], opts: &ChainOptions) -> Vec<Verdict> {
         let flowing = hop.state == TapState::Flowing;
         let loss = i
             .checked_sub(1)
+            .filter(|_| !opts.grid)
             .map(|p| hops[p].recent_packets)
             .filter(|&upstream| upstream >= opts.min_packets)
             .map(|upstream| 1.0 - hop.recent_packets as f64 / upstream as f64);
+        let rate = hop.recent_packets as f64 / RECENT_SECS as f64;
+        let below_expected = flowing
+            && opts
+                .expect_pps
+                .get(i)
+                .copied()
+                .flatten()
+                .is_some_and(|expected| rate < expected);
         verdicts.push(Verdict {
             loss,
-            degraded: flowing && loss.is_some_and(|l| l >= opts.degraded_drop),
-            stops_here: i > 0 && all_flowing_so_far && !flowing,
+            degraded: below_expected || (flowing && loss.is_some_and(|l| l >= opts.degraded_drop)),
+            below_expected,
+            stops_here: !opts.grid && i > 0 && all_flowing_so_far && !flowing,
         });
         all_flowing_so_far &= flowing;
     }
