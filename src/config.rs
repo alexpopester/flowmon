@@ -14,7 +14,7 @@
 //! ]
 //! ```
 
-use crate::spec::{Hop, TapSpec};
+use crate::spec::{Hop, Kind, TapSpec};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -112,9 +112,17 @@ struct RawTap {
     filter: Option<String>,
     expect_pps: Option<f64>,
     kind: Option<String>,
-    // Line taps' command: accepted here only to say they aren't supported yet.
-    #[allow(dead_code)]
-    cmd: Option<Vec<String>>,
+    cmd: Option<Command>,
+}
+
+#[derive(Deserialize)]
+#[serde(
+    untagged,
+    expecting = "a command: a string (run by sh -c) or a list of arguments"
+)]
+enum Command {
+    Shell(String),
+    Argv(Vec<String>),
 }
 
 impl Config {
@@ -166,12 +174,15 @@ fn resolve_path(
 }
 
 fn resolve_tap(raw: &RawTap, locations: &BTreeMap<String, OneOrMany>) -> Result<PathTap, String> {
-    match raw.kind.as_deref() {
-        None | Some("pcap") => {}
-        Some("line") => return Err("line taps aren't supported yet (planned)".into()),
-        Some(other) => return Err(format!("unknown kind {other:?} (expected \"pcap\")")),
-    }
-    let iface = raw.iface.clone().ok_or("missing iface")?;
+    let line = match raw.kind.as_deref() {
+        None | Some("pcap") => false,
+        Some("line") => true,
+        Some(other) => {
+            return Err(format!(
+                "unknown kind {other:?} (expected \"pcap\" or \"line\")"
+            ));
+        }
+    };
     let local = OneOrMany::One("local".into());
     let mut via = Vec::new();
     for item in raw.via.as_ref().unwrap_or(&local).items() {
@@ -190,12 +201,27 @@ fn resolve_tap(raw: &RawTap, locations: &BTreeMap<String, OneOrMany>) -> Result<
             ),
         }
     }
-    let spec = TapSpec::new(
-        via,
-        iface,
-        raw.filter.clone().unwrap_or_default(),
-        raw.name.clone(),
-    )
+    let spec = if line {
+        if raw.iface.is_some() || raw.filter.is_some() {
+            return Err("a line tap takes cmd, not iface or filter".into());
+        }
+        let cmd = match raw.cmd.as_ref().ok_or("a line tap needs cmd")? {
+            Command::Shell(s) => ["sh", "-c", s].map(String::from).into(),
+            Command::Argv(argv) => argv.clone(),
+        };
+        TapSpec::new_line(via, cmd, raw.name.clone())
+    } else {
+        if raw.cmd.is_some() {
+            return Err("cmd is for line taps: add kind = \"line\"".into());
+        }
+        let iface = raw.iface.clone().ok_or("missing iface")?;
+        TapSpec::new(
+            via,
+            iface,
+            raw.filter.clone().unwrap_or_default(),
+            raw.name.clone(),
+        )
+    }
     .map_err(|e| e.to_string())?;
     Ok(PathTap {
         spec,
@@ -228,12 +254,21 @@ pub fn to_toml(path: &str, taps: &[TapSpec]) -> String {
     );
     for t in taps {
         let via: Vec<String> = t.via.iter().map(|h| toml_string(&h.to_string())).collect();
+        let what = match &t.kind {
+            Kind::Pcap => format!(
+                "iface = {}, filter = {}",
+                toml_string(&t.iface),
+                toml_string(&t.filter)
+            ),
+            Kind::Line(cmd) => {
+                let cmd: Vec<String> = cmd.iter().map(|a| toml_string(a)).collect();
+                format!("kind = \"line\", cmd = [{}]", cmd.join(", "))
+            }
+        };
         out += &format!(
-            "  {{ name = {}, via = [{}], iface = {}, filter = {} }},\n",
+            "  {{ name = {}, via = [{}], {what} }},\n",
             toml_string(&t.name),
             via.join(", "),
-            toml_string(&t.iface),
-            toml_string(&t.filter)
         );
     }
     out + "]\n"

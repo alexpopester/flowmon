@@ -252,3 +252,60 @@ fn a_summary_says_where_and_what_without_the_plumbing() {
          sudo -n nsenter -t <pid of ingest> -n tcpdump -i eth0 -Q in -s 96 -U --immediate-mode -w -"
     );
 }
+
+use flowmon::spec::Kind;
+
+#[test]
+fn a_cli_line_tap_runs_its_command_through_sh_where_it_lives() {
+    let spec = TapSpec::parse_line("ssh:vm-07|tail -F /var/log/app.log | grep --line-buffered ok")
+        .unwrap();
+
+    assert_eq!(spec.via, [Hop::Ssh("vm-07".into())]);
+    assert_eq!(
+        spec.kind,
+        Kind::Line(vec![
+            "sh".into(),
+            "-c".into(),
+            "tail -F /var/log/app.log | grep --line-buffered ok".into()
+        ])
+    );
+    assert_eq!(
+        spec.name, "vm-07:tail",
+        "named after the place and the program"
+    );
+    let e = TapSpec::parse_line("ssh:vm").unwrap_err().to_string();
+    assert!(e.contains("<hops>|<command>"), "{e}");
+}
+
+#[test]
+fn a_line_tap_runs_in_the_cleanup_wrapper_without_sudo() {
+    let spec = TapSpec::parse_line("local|journalctl -f").unwrap();
+
+    let cmd = spec.capture_command(&Capture::default());
+
+    assert_eq!(&cmd[..2], ["sh", "-c"]);
+    assert_eq!(cmd[3], flowmon::spec::MARKER);
+    assert_eq!(
+        &cmd[4..],
+        ["sh", "-c", "journalctl -f"],
+        "no sudo: add it to the command if needed"
+    );
+}
+
+#[test]
+fn a_line_tap_in_a_container_uses_exec() {
+    let spec = TapSpec::parse_line("ssh:vm>docker:web|tail -F /app/log").unwrap();
+
+    let cmd = spec.capture_command(&Capture::default());
+
+    assert_eq!(
+        &cmd[4..],
+        ["docker", "exec", "web", "sh", "-c", "tail -F /app/log"]
+    );
+    assert_eq!(spec.name, "web:tail");
+    let summary = spec.summary(&Capture::default());
+    assert_eq!(
+        summary,
+        "on vm, in docker container web\ndocker exec web sh -c 'tail -F /app/log'"
+    );
+}

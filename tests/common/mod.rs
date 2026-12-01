@@ -136,3 +136,24 @@ pub fn three_packets() -> Vec<u8> {
         .packet(1, 2, &[0; 10], 100)
         .build()
 }
+
+/// A stand-in tcpdump that keeps flowing: a packet every 100 ms until stopped.
+pub fn fake_tcpdump_streaming(name: &str) -> PathBuf {
+    let header = tmp(&format!("{name}-header.pcap"));
+    let packet = tmp(&format!("{name}-packet.pcap"));
+    let one = PcapBuilder::little_us().packet(1, 0, &[0; 10], 100).build();
+    std::fs::write(&header, &one[..24]).unwrap();
+    std::fs::write(&packet, &one[24..]).unwrap();
+    let script = tmp(&format!("{name}.sh"));
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\ncat {}\nwhile :; do cat {} || exit; sleep 0.1; done\n",
+            header.display(),
+            packet.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    script
+}

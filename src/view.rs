@@ -18,6 +18,8 @@ pub struct Row<'a> {
     pub status: &'a Snapshot,
     /// What the chain says about this hop (default in a grid: nothing).
     pub verdict: Verdict,
+    /// Counts lines, not packets.
+    pub lines: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -115,7 +117,14 @@ fn body_lines<'a>(rows: &[Row], opts: &ViewOptions) -> Vec<Line<'a>> {
                 Span::raw(format!("{:w_name$}  ", r.name)),
                 Span::raw(format!("{:w_iface$}  ", r.iface)),
                 Span::raw(format!("{:w_filter$}  ", truncate(r.filter, w_filter))),
-                Span::raw(format!("{:>9}  ", format!("{} pps", fmt::count(s.pps)))),
+                Span::raw(format!(
+                    "{:>9}  ",
+                    format!(
+                        "{} {}",
+                        fmt::count(s.pps),
+                        if r.lines { "l/s" } else { "pps" }
+                    )
+                )),
                 Span::raw(format!("{:>10}  ", fmt::rate(s.bps, opts.bytes))),
                 Span::styled(
                     format!("{}  ", sparkline(&s.history)),

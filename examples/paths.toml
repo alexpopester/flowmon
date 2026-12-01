@@ -19,6 +19,9 @@ taps = [
   { name = "fw-01", via = "ssh:fw-01", iface = "bond0", filter = "udp dst port 5000", expect_pps = 1000 },
   { name = "vm-07", via = "ingest-vm", iface = "ens3", filter = "udp dst port 5000" },
   { name = "ingest", via = "ingest", iface = "eth0", filter = "udp dst port 5000" },
+  # A line tap: counts the lines a command prints (here, inside the container). Loss
+  # isn't compared between packets and lines, but "stops here" still applies.
+  { name = "ingest log", via = "ingest", kind = "line", cmd = ["tail", "-F", "/var/log/ingest.log"] },
 ]
 
 [path.admin]

@@ -44,8 +44,19 @@ impl Hop {
 pub struct TapSpec {
     pub name: String,
     pub via: Vec<Hop>,
+    /// Packet taps only (empty for line taps).
     pub iface: String,
     pub filter: String,
+    pub kind: Kind,
+}
+
+/// What a tap counts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Kind {
+    /// Packets, from tcpdump's pcap output.
+    Pcap,
+    /// Output lines of this command (one line, one event).
+    Line(Vec<String>),
 }
 
 /// How captures are run, wherever the tap lives.
@@ -208,6 +219,16 @@ impl TapSpec {
             Some((last, [])) => format!("on {last}"),
             Some((last, jumps)) => format!("on {last} (via {})", jumps.join(", ")),
         };
+        if let Kind::Line(_) = self.kind {
+            if let Some(Hop::Container(runtime, name)) = self.via.last() {
+                place += &format!(", in {} container {name}", runtime.command());
+            }
+            let what = self.capture_argv(capture);
+            return format!(
+                "{place}\n{}",
+                crate::shell::join(what.iter().map(String::as_str))
+            );
+        }
         let mut what: Vec<String> = self.sudo(capture).iter().map(|s| s.to_string()).collect();
         if let Some(Hop::Container(runtime, name)) = self.via.last() {
             place += &format!(", in {} container {name}'s network", runtime.command());
@@ -251,6 +272,17 @@ impl TapSpec {
 
     /// The bare capture, unwrapped: tcpdump writing pcap to stdout.
     pub fn capture_argv(&self, capture: &Capture) -> Vec<String> {
+        if let Kind::Line(cmd) = &self.kind {
+            // A plain exec into the container: the command is meant to run there.
+            let mut argv: Vec<String> = match self.via.last() {
+                Some(Hop::Container(runtime, name)) => {
+                    vec![runtime.command().into(), "exec".into(), name.clone()]
+                }
+                _ => Vec::new(),
+            };
+            argv.extend(cmd.iter().cloned());
+            return argv;
+        }
         let sudo = self.sudo(capture);
         let mut argv: Vec<String> = match self.via.last() {
             Some(Hop::Container(runtime, name)) => {
@@ -321,10 +353,7 @@ impl FromStr for TapSpec {
             return Err(SpecError(format!("tap {s:?}: missing interface")));
         }
         let filter = parts.next().unwrap_or_default().trim().to_string();
-        let via: Vec<Hop> = location
-            .split('>')
-            .map(|h| h.trim().parse())
-            .collect::<Result<_, _>>()?;
+        let via = parse_hops(location)?;
         TapSpec::new(via, iface, filter, None).map_err(|e| SpecError(format!("tap {s:?}: {e}")))
     }
 }
@@ -338,29 +367,91 @@ impl TapSpec {
         filter: String,
         name: Option<String>,
     ) -> Result<TapSpec, SpecError> {
-        if let Some(i) = via.iter().position(|h| matches!(h, Hop::Container(..)))
-            && i + 1 != via.len()
-        {
-            return Err(SpecError("a container hop must be the last hop".into()));
-        }
+        check_container_last(&via)?;
         let mut spec = TapSpec {
             name: String::new(),
             via,
             iface,
             filter,
+            kind: Kind::Pcap,
         };
-        spec.name = match name {
-            Some(name) => name,
-            None => {
-                let place = match spec.via.last() {
-                    Some(Hop::Container(_, name)) => name.as_str(),
-                    _ => spec.location(),
-                };
-                format!("{place}:{}", spec.iface)
-            }
-        };
+        spec.name = name.unwrap_or_else(|| format!("{}:{}", spec.place(), spec.iface));
         Ok(spec)
     }
+
+    /// A line tap: counts the lines `cmd` prints. Without a name, it is named
+    /// `<place>:<program>`.
+    pub fn new_line(
+        via: Vec<Hop>,
+        cmd: Vec<String>,
+        name: Option<String>,
+    ) -> Result<TapSpec, SpecError> {
+        check_container_last(&via)?;
+        if cmd.is_empty() || cmd[0].is_empty() {
+            return Err(SpecError("a line tap needs a command".into()));
+        }
+        let mut spec = TapSpec {
+            name: String::new(),
+            via,
+            iface: String::new(),
+            filter: String::new(),
+            kind: Kind::Line(cmd),
+        };
+        spec.name = name.unwrap_or_else(|| format!("{}:{}", spec.place(), spec.program()));
+        Ok(spec)
+    }
+
+    /// CLI form of a line tap: `<hops>|<command>`, the command run by `sh -c`.
+    pub fn parse_line(s: &str) -> Result<TapSpec, SpecError> {
+        let Some((location, command)) = s.split_once('|') else {
+            return Err(SpecError(format!(
+                "line tap {s:?}: expected <hops>|<command>"
+            )));
+        };
+        let command = command.trim();
+        if command.is_empty() {
+            return Err(SpecError(format!("line tap {s:?}: missing command")));
+        }
+        let via = parse_hops(location)?;
+        let cmd = ["sh", "-c", command].map(String::from).into();
+        TapSpec::new_line(via, cmd, None).map_err(|e| SpecError(format!("line tap {s:?}: {e}")))
+    }
+
+    /// The container, or the last host: for names.
+    fn place(&self) -> &str {
+        match self.via.last() {
+            Some(Hop::Container(_, name)) => name,
+            _ => self.location(),
+        }
+    }
+
+    /// The program a line tap runs, for its name: `tail` for `sh -c 'tail -F x'`.
+    fn program(&self) -> &str {
+        let Kind::Line(cmd) = &self.kind else {
+            return "";
+        };
+        let first = match cmd.as_slice() {
+            [sh, c, script, ..] if sh == "sh" && c == "-c" => {
+                script.split_whitespace().next().unwrap_or(sh)
+            }
+            [first, ..] => first,
+            [] => "",
+        };
+        first.rsplit('/').next().unwrap_or(first)
+    }
+}
+
+fn check_container_last(via: &[Hop]) -> Result<(), SpecError> {
+    match via.iter().position(|h| matches!(h, Hop::Container(..))) {
+        Some(i) if i + 1 != via.len() => {
+            Err(SpecError("a container hop must be the last hop".into()))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn parse_hops(location: &str) -> Result<Vec<Hop>, SpecError> {
+    location.split('>').map(|h| h.trim().parse()).collect()
 }
 
 impl FromStr for Hop {
@@ -398,6 +489,20 @@ impl std::fmt::Display for Hop {
             Hop::Local => f.write_str("local"),
             Hop::Ssh(dest) => write!(f, "ssh:{dest}"),
             Hop::Container(runtime, name) => write!(f, "{}:{name}", runtime.command()),
+        }
+    }
+}
+
+impl TapSpec {
+    /// What it captures, in a word or two: the filter, or a line tap's command (its
+    /// script, when that is `sh -c <script>`).
+    pub fn what(&self) -> String {
+        match &self.kind {
+            Kind::Pcap => self.filter.clone(),
+            Kind::Line(cmd) => match cmd.as_slice() {
+                [sh, c, script] if sh == "sh" && c == "-c" => script.clone(),
+                _ => crate::shell::join(cmd.iter().map(String::as_str)),
+            },
         }
     }
 }

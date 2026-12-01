@@ -36,6 +36,7 @@ fn fake_runtime(name: &str) -> FakeRuntime {
         &fake.bin.join("docker"),
         &format!(
             "printf '%s\\n' \"$@\" > {}\n\
+             [ \"$1\" = exec ] && {{ shift 2; exec \"$@\"; }}\n\
              case \"$5\" in ingest) echo 4242;; stopped) echo 0;; \
              *) echo \"Error: No such container: $5\" >&2; exit 1;; esac\n",
             fake.docker_args.display()
@@ -135,4 +136,33 @@ fn a_stopped_container_says_so() {
         error.contains("container stopped is not running"),
         "{error}"
     );
+}
+
+#[test]
+fn a_line_tap_in_a_container_runs_through_exec() {
+    let fake = fake_runtime("ctr-line");
+    let spec = TapSpec::parse_line("docker:web|printf 'x\\ny\\n'; exec sleep 30").unwrap();
+    let cmd = spec.command(&Capture {
+        sudo: false,
+        ..Capture::default()
+    });
+    let path = format!(
+        "PATH={}:{}",
+        fake.bin.display(),
+        std::env::var("PATH").unwrap()
+    );
+    let tap = Tap::start_with(
+        ["env".to_string(), path]
+            .into_iter()
+            .chain(cmd)
+            .collect::<Vec<_>>(),
+        flowmon::tap::TapOptions {
+            stream: flowmon::tap::Stream::Lines,
+            ..Default::default()
+        },
+    );
+
+    wait_for(&tap, "lines", |s| s.total_packets == 2);
+    let docker = std::fs::read_to_string(&fake.docker_args).unwrap();
+    assert_eq!(docker.lines().take(2).collect::<Vec<_>>(), ["exec", "web"]);
 }

@@ -468,3 +468,49 @@ fn in_a_terminal_tab_switches_between_a_config_s_paths() {
         "second path drawn after Tab: {screen}"
     );
 }
+
+#[test]
+fn check_counts_a_line_tap_and_flags_where_lines_stop_after_packets() {
+    let script = fake_tcpdump_dead_on("line-chain");
+    let out = flowmon(&[
+        "check",
+        "--no-sudo",
+        "--tcpdump",
+        path_str(&script),
+        "--for",
+        "1",
+        "-l",
+        "local|printf 'a\\nb\\nc\\n'; exec sleep 30",
+    ]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{stdout}");
+    let row = stdout
+        .lines()
+        .find(|l| l.starts_with("local:printf"))
+        .expect(&stdout);
+    assert!(
+        row.contains("flowing") && row.split_whitespace().any(|w| w == "3"),
+        "{row}"
+    );
+
+    let script = fake_tcpdump_streaming("line-chain-streaming");
+    // Packets arrive, the app logs nothing: that's where it stops.
+    let out = flowmon(&[
+        "check",
+        "--no-sudo",
+        "--tcpdump",
+        path_str(&script),
+        "--for",
+        "2",
+        "-t",
+        "local|eth0|",
+        "-l",
+        "local|exec sleep 30",
+    ]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{stdout}");
+    assert!(
+        stdout.contains("FAIL: local:exec never (flow stops here)"),
+        "{stdout}"
+    );
+}

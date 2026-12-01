@@ -135,3 +135,25 @@ fn a_grid_has_no_loss_or_stops_but_still_expected_rates() {
     assert!(v.iter().all(|v| v.loss.is_none() && !v.stops_here), "{v:?}");
     assert!(v[2].degraded);
 }
+
+#[test]
+fn packets_and_lines_are_not_compared_but_the_flow_can_stop_at_either() {
+    let opts = ChainOptions {
+        line_taps: vec![false, true, true],
+        ..ChainOptions::default()
+    };
+
+    let v = chain::analyze(
+        &[hop(Flowing, 1000), hop(Flowing, 10), hop(Flowing, 5)],
+        &opts,
+    );
+    assert_eq!(v[1].loss, None, "packets vs log lines: no loss figure");
+    assert!(!v[1].degraded);
+    assert!(
+        (v[2].loss.unwrap() - 0.5).abs() < 1e-9,
+        "line vs line compares"
+    );
+
+    let v = chain::analyze(&[hop(Flowing, 1000), hop(Idle, 0), hop(Never, 0)], &opts);
+    assert!(v[1].stops_here, "packets arrive, the app logs nothing");
+}

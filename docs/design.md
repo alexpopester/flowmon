@@ -52,6 +52,14 @@ Commands are built as **argv lists**, never as strings. At each ssh boundary the
 - **sudo:** being root locally skips sudo only for local taps; remote taps keep `sudo -n` unless `--no-sudo` is given.
 - **Retry (implemented):** a dead capture restarts after 1s, doubling to 30s, and the backoff resets after a run that stayed up longer than that. The error row shows `…; retrying in Ns`. Not retried: `Permission denied`, sudo password/terminal prompts, host-key failures, non-pcap stdout, and commands that can't start. A clean exit (status 0) restarts quietly.
 
+## Line taps
+
+**Implemented in step 6.** `kind = "line"` with `cmd` as an argv list or a string (run by `sh -c`); on the CLI, `-l '<hops>|<command>'`.
+- Each complete line is one event, and bytes include the newline. Counting happens in the same tap runner, using `Stream::Lines` instead of the pcap parser.
+- Runs inside the same cleanup wrapper (so `reap` and stop-on-disconnect apply), **without sudo**: put it in the command if needed. In a container it uses plain `<runtime> exec <ctr> …`.
+- Named `<place>:<program>`, e.g. `web:tail` (for `sh -c` it uses the script's first word). Shown as `l/s` with the command in the filter column.
+- In a chain, loss is only computed between neighbours of the same kind. "Stops here" crosses kinds: "packets reach the VM, the app logs nothing" is the case it's for.
+
 ## Remote cleanup
 
 **Implemented in step 4.** Every capture, local or remote, runs inside a small `sh` wrapper (`sh -c <script> flowmon-tap <capture...>`):

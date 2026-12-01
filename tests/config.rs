@@ -138,11 +138,6 @@ fn typos_and_unsupported_settings_are_errors_not_ignored() {
     assert!(e.contains("layuot"), "{e}");
     assert!(e.contains("line 2"), "points at the line: {e}");
 
-    let e = error(
-        "[path.p]\ntaps = [{ via = \"local\", kind = \"line\", cmd = [\"tail\", \"-F\", \"x\"] }]\n",
-    );
-    assert!(e.contains("line taps"), "{e}");
-
     let e = error("[path.p]\nlayout = \"ring\"\ntaps = []\n");
     assert!(e.contains("ring"), "{e}");
 }
@@ -197,5 +192,62 @@ fn a_saved_path_name_that_needs_quoting_survives() {
 fn the_example_config_parses() {
     let config = parse(include_str!("../examples/paths.toml"));
     assert_eq!(config.paths.len(), 2);
-    assert_eq!(config.paths[0].taps.len(), 4);
+    assert_eq!(config.paths[0].taps.len(), 5);
+}
+
+#[test]
+fn line_taps_take_a_command_as_a_list_or_a_shell_string() {
+    use flowmon::spec::Kind;
+    let config = parse(
+        r#"
+[path.p]
+taps = [
+  { via = ["ssh:vm", "docker:web"], kind = "line", cmd = ["tail", "-F", "/app/log"] },
+  { name = "errors", via = "ssh:vm", kind = "line", cmd = "journalctl -f | grep --line-buffered ERR" },
+]
+"#,
+    );
+    let taps = &config.paths[0].taps;
+
+    assert_eq!(
+        taps[0].spec.kind,
+        Kind::Line(vec!["tail".into(), "-F".into(), "/app/log".into()])
+    );
+    assert_eq!(taps[0].spec.name, "web:tail");
+    assert_eq!(
+        taps[1].spec.kind,
+        Kind::Line(vec![
+            "sh".into(),
+            "-c".into(),
+            "journalctl -f | grep --line-buffered ERR".into()
+        ])
+    );
+}
+
+#[test]
+fn line_taps_need_a_command_and_take_no_interface_or_filter() {
+    let e = error("[path.p]\ntaps = [{ kind = \"line\" }]\n");
+    assert!(e.contains("cmd"), "{e}");
+    let e = error("[path.p]\ntaps = [{ kind = \"line\", cmd = \"x\", iface = \"eth0\" }]\n");
+    assert!(e.contains("iface"), "{e}");
+    let e = error("[path.p]\ntaps = [{ via = \"local\", iface = \"eth0\", cmd = \"x\" }]\n");
+    assert!(e.contains("kind = \"line\""), "a cmd without kind: {e}");
+}
+
+#[test]
+fn saved_line_taps_read_back_the_same() {
+    use flowmon::spec::TapSpec;
+    let taps = vec![
+        TapSpec::parse_line("ssh:vm>docker:web|tail -F '/app/my log' | grep \"x\"").unwrap(),
+        "local|lo|udp".parse().unwrap(),
+    ];
+
+    let text = flowmon::config::to_toml("p", &taps);
+
+    let back: Vec<TapSpec> = parse(&text).paths[0]
+        .taps
+        .iter()
+        .map(|t| t.spec.clone())
+        .collect();
+    assert_eq!(back, taps, "{text}");
 }

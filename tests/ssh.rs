@@ -144,3 +144,30 @@ fn a_remote_capture_failure_still_shows_its_own_error() {
     assert!(error.contains("No such device exists"), "{error}");
     assert!(error.contains("exit status: 1"), "{error}");
 }
+
+#[test]
+fn a_line_tap_runs_its_command_intact_through_ssh() {
+    let Some(sshd) = sshd("line") else { return };
+    let spec = TapSpec::parse_line(
+        "ssh:hop1>ssh:hop2|printf '%s\\n' \"it's $((1+1))\" 'a  b' c; exec sleep 30",
+    )
+    .unwrap();
+    let capture = Capture {
+        sudo: false,
+        ssh_config: Some(sshd.config.display().to_string()),
+        ..Capture::default()
+    };
+    let opts = flowmon::tap::TapOptions {
+        stream: flowmon::tap::Stream::Lines,
+        ..Default::default()
+    };
+
+    let tap = Tap::start_with(spec.command(&capture), opts);
+
+    wait_for_packets(&tap, 3);
+    std::thread::sleep(Duration::from_millis(200));
+    let s = tap.status();
+    assert_eq!(s.total_packets, 3);
+    // "it's 2\n" + "a  b\n" + "c\n": quoting and the shell arithmetic made it through.
+    assert_eq!(s.total_bytes, 7 + 5 + 2, "{s:?}");
+}

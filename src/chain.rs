@@ -14,6 +14,9 @@ pub struct ChainOptions {
     pub grid: bool,
     /// Per tap (by index; missing means none): degraded when flowing below this rate.
     pub expect_pps: Vec<Option<f64>>,
+    /// Per tap (by index; missing means no): counts lines, not packets. Loss is only
+    /// worked out between neighbours of the same kind.
+    pub line_taps: Vec<bool>,
 }
 
 impl Default for ChainOptions {
@@ -23,6 +26,7 @@ impl Default for ChainOptions {
             min_packets: 10,
             grid: false,
             expect_pps: Vec::new(),
+            line_taps: Vec::new(),
         }
     }
 }
@@ -43,13 +47,14 @@ pub struct Verdict {
 }
 
 pub fn analyze(hops: &[Snapshot], opts: &ChainOptions) -> Vec<Verdict> {
+    let is_line = |i: usize| opts.line_taps.get(i).copied().unwrap_or(false);
     let mut verdicts = Vec::with_capacity(hops.len());
     let mut all_flowing_so_far = true;
     for (i, hop) in hops.iter().enumerate() {
         let flowing = hop.state == TapState::Flowing;
         let loss = i
             .checked_sub(1)
-            .filter(|_| !opts.grid)
+            .filter(|&p| !opts.grid && is_line(p) == is_line(i))
             .map(|p| hops[p].recent_packets)
             .filter(|&upstream| upstream >= opts.min_packets)
             .map(|upstream| 1.0 - hop.recent_packets as f64 / upstream as f64);

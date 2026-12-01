@@ -2,8 +2,8 @@ use flowmon::app::App;
 use flowmon::chain::{self, ChainOptions, Verdict};
 use flowmon::config::{self, Config, Layout, Path, PathTap};
 use flowmon::meter::{Snapshot, TapState};
-use flowmon::spec::{Capture, TapSpec};
-use flowmon::tap::{Tap, TapOptions};
+use flowmon::spec::{Capture, Kind, TapSpec};
+use flowmon::tap::{Stream, Tap, TapOptions};
 use flowmon::view::{self, Row};
 use flowmon::{fmt, shell};
 use ratatui::crossterm::event::{self, Event, KeyEventKind};
@@ -23,6 +23,9 @@ usage: flowmon [plan|check|reap] [<config.toml> [<path>]] [options] [-t <tap> ..
                          'local|eth0|udp port 5000'  'ssh:jump01>ssh:vm-07|eth0|udp'
                          hops: local, ssh:<host>, docker:<ctr>, podman:<ctr> (last;
                          captures in the container's network from its host)
+  -l, --line <spec>      an ad hoc line tap: <hops>|<command>, counting the lines the
+                         command prints (run by sh -c where the tap lives), e.g.
+                         'ssh:vm-07>docker:ingest|tail -F /var/log/ingest.log'
                          Ad hoc taps are a path in order: loss is shown against the tap
                          before.
       --grid             ad hoc taps are not in path order: no loss or \"stops here\"
@@ -88,6 +91,12 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     while let Some(arg) = args.next() {
         let mut value = |name: &str| args.next().ok_or(format!("{name} needs a value"));
         match arg.as_str() {
+            "-l" | "--line" => {
+                let spec = value(&arg)?;
+                parsed
+                    .taps
+                    .push(TapSpec::parse_line(&spec).map_err(|e| format!("{e}"))?);
+            }
             "-t" | "--tap" => {
                 let spec = value(&arg)?;
                 parsed.taps.push(spec.parse().map_err(|e| format!("{e}"))?);
@@ -209,6 +218,7 @@ impl Running {
             degraded_drop: self.path.degraded_drop,
             grid: self.path.layout == Layout::Grid,
             expect_pps: self.path.taps.iter().map(|t| t.expect_pps).collect(),
+            line_taps: self.path.taps.iter().map(|t| is_line(&t.spec)).collect(),
             ..ChainOptions::default()
         };
         chain::analyze(statuses, &opts)
@@ -251,7 +261,13 @@ fn main() -> ExitCode {
             let taps = path
                 .taps
                 .iter()
-                .map(|t| Tap::start_with(t.spec.command(&args.capture), opts))
+                .map(|t| {
+                    let stream = match is_line(&t.spec) {
+                        true => Stream::Lines,
+                        false => Stream::Pcap,
+                    };
+                    Tap::start_with(t.spec.command(&args.capture), TapOptions { stream, ..opts })
+                })
                 .collect();
             Running { path, taps }
         })
@@ -287,6 +303,10 @@ fn main() -> ExitCode {
     // Dropping the taps stops their captures.
     drop(running);
     exit
+}
+
+fn is_line(spec: &TapSpec) -> bool {
+    matches!(spec.kind, Kind::Line(_))
 }
 
 fn all_taps(paths: &[Path]) -> impl Iterator<Item = &TapSpec> {
@@ -398,18 +418,24 @@ fn run_tui(running: &[Running], stop: &AtomicBool) -> bool {
         let r = &running[app.tab()];
         let shown = app.shown(r.statuses());
         let verdicts = r.verdicts(&shown);
+        let whats: Vec<String> = r.path.taps.iter().map(|t| t.spec.what()).collect();
         let rows: Vec<Row> = r
             .path
             .taps
             .iter()
             .zip(&shown)
             .zip(verdicts)
-            .map(|((tap, status), verdict)| Row {
+            .zip(&whats)
+            .map(|(((tap, status), verdict), what)| Row {
                 name: &tap.spec.name,
-                iface: &tap.spec.iface,
-                filter: &tap.spec.filter,
+                iface: match is_line(&tap.spec) {
+                    true => "line",
+                    false => &tap.spec.iface,
+                },
+                filter: what,
                 status,
                 verdict,
+                lines: is_line(&tap.spec),
             })
             .collect();
         let mut opts = app.view_options();

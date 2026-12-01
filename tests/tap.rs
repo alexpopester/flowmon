@@ -237,3 +237,35 @@ fn the_idle_threshold_can_be_set_per_tap() {
     wait_until("idle", || tap.status().state == TapState::Idle);
     assert_eq!(tap.status().total_packets, 3);
 }
+
+fn line_tap(script: &str) -> Tap {
+    use flowmon::tap::{Stream, TapOptions};
+    Tap::start_with(
+        argv(&["sh", "-c", script]),
+        TapOptions {
+            stream: Stream::Lines,
+            ..TapOptions::default()
+        },
+    )
+}
+
+#[test]
+fn a_line_tap_counts_each_line_as_one_event() {
+    // A line split across writes is still one line; the unterminated tail isn't one yet.
+    let tap = line_tap("printf 'one\\ntw'; sleep 0.2; printf 'o\\nthree\\nfour'; exec sleep 30");
+
+    wait_until("3 lines", || tap.status().total_packets == 3);
+    std::thread::sleep(Duration::from_millis(100));
+    let s = tap.status();
+    assert_eq!(s.total_packets, 3, "{s:?}");
+    assert_eq!(s.total_bytes, 4 + 4 + 6, "line lengths with their newlines");
+    assert_eq!(s.state, TapState::Flowing);
+}
+
+#[test]
+fn a_line_tap_that_fails_shows_its_error_like_any_tap() {
+    let tap = line_tap("echo 'tail: cannot open x' >&2; exit 1");
+
+    wait_until("error", || tap.status().error.is_some());
+    assert!(tap.status().error.unwrap().contains("tail: cannot open x"));
+}

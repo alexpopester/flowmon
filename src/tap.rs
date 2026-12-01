@@ -32,6 +32,18 @@ impl Default for Retry {
 pub struct TapOptions {
     pub retry: Retry,
     pub idle_after: Duration,
+    /// What the command's stdout carries.
+    pub stream: Stream,
+}
+
+/// What a capture command writes to stdout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Stream {
+    /// A pcap stream: each packet is an event.
+    #[default]
+    Pcap,
+    /// Text: each line is an event.
+    Lines,
 }
 
 impl Default for TapOptions {
@@ -39,6 +51,7 @@ impl Default for TapOptions {
         TapOptions {
             retry: Retry::default(),
             idle_after: Duration::from_secs(2),
+            stream: Stream::Pcap,
         }
     }
 }
@@ -133,7 +146,6 @@ impl Tap {
 
     pub fn start_with(argv: Vec<String>, opts: impl Into<TapOptions>) -> Tap {
         let opts = opts.into();
-        let retry = opts.retry;
         let shared = Arc::new(Mutex::new(Shared {
             meter: Meter::new(Instant::now()).idle_after(opts.idle_after),
             error: None,
@@ -147,7 +159,7 @@ impl Tap {
             Ok(child) => {
                 shared.lock().unwrap().pgid = Some(child.id());
                 let s = Arc::clone(&shared);
-                std::thread::spawn(move || supervise(argv, child, retry, &s));
+                std::thread::spawn(move || supervise(argv, child, opts, &s));
             }
             Err(e) => {
                 shared.lock().unwrap().error = Some(format!("cannot start {}: {e}", argv[0]));
@@ -176,12 +188,13 @@ impl Tap {
 
 /// Run the capture until the tap is dropped: wait for each run to end, then restart it
 /// after a growing delay (reset after a run that stayed up longer than `retry.max`).
-fn supervise(argv: Vec<String>, first: Child, retry: Retry, shared: &Mutex<Shared>) {
+fn supervise(argv: Vec<String>, first: Child, opts: TapOptions, shared: &Mutex<Shared>) {
+    let retry = opts.retry;
     let mut child = first;
     let mut delay = retry.initial;
     loop {
         let started = Instant::now();
-        let outcome = run(child, shared);
+        let outcome = run(child, shared, opts.stream);
         if started.elapsed() > retry.max {
             delay = retry.initial;
         }
@@ -233,7 +246,7 @@ fn supervise(argv: Vec<String>, first: Child, retry: Retry, shared: &Mutex<Share
 }
 
 /// One run: count packets until stdout ends, then work out why it ended.
-fn run(mut child: Child, shared: &Mutex<Shared>) -> Outcome {
+fn run(mut child: Child, shared: &Mutex<Shared>, stream: Stream) -> Outcome {
     let pgid = child.id();
     let _keep_alive = child.stdin.take();
     let stdout = child.stdout.take().unwrap();
@@ -246,7 +259,14 @@ fn run(mut child: Child, shared: &Mutex<Shared>) -> Outcome {
             .last()
     });
 
-    if let Err(e) = read_packets(stdout, shared) {
+    let read = match stream {
+        Stream::Pcap => read_packets(stdout, shared),
+        Stream::Lines => {
+            read_lines(stdout, shared);
+            Ok(())
+        }
+    };
+    if let Err(e) = read {
         // Whatever printed that will print it again: don't retry.
         stop_group(pgid);
         let _ = child.wait();
@@ -270,6 +290,37 @@ fn run(mut child: Child, shared: &Mutex<Shared>) -> Outcome {
     } else {
         Outcome::Failed(msg)
     }
+}
+
+/// Count stdout's complete lines into the meter until EOF. Bytes include the newline.
+fn read_lines(mut stdout: impl Read, shared: &Mutex<Shared>) {
+    let mut buf = vec![0u8; 64 * 1024];
+    // Length so far of a line not yet ended by a newline.
+    let mut partial: u32 = 0;
+    loop {
+        let n = match stdout.read(&mut buf) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => n,
+        };
+        let now = Instant::now();
+        let mut s = shared.lock().unwrap();
+        let mut start = 0;
+        for end in newlines(&buf[..n]) {
+            let len = partial.saturating_add((end + 1 - start) as u32);
+            s.meter.record(now, len);
+            partial = 0;
+            start = end + 1;
+        }
+        partial = partial.saturating_add((n - start) as u32);
+    }
+}
+
+fn newlines(chunk: &[u8]) -> impl Iterator<Item = usize> + '_ {
+    chunk
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| **b == b'\n')
+        .map(|(i, _)| i)
 }
 
 /// Feed stdout through the pcap parser into the meter until EOF.

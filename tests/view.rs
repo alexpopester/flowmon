@@ -29,6 +29,7 @@ fn row<'a>(name: &'a str, status: &'a Snapshot) -> Row<'a> {
         filter: "udp dst port 5000",
         status,
         verdict: Verdict::default(),
+        lines: false,
     }
 }
 
@@ -295,4 +296,20 @@ fn with_several_paths_the_header_lists_them_numbered() {
         "{}",
         single[0]
     );
+}
+
+#[test]
+fn a_line_tap_shows_lines_per_second() {
+    let s = snap(TapState::Flowing, 12.0, 8000.0);
+    let log = Row {
+        lines: true,
+        iface: "line",
+        filter: "tail -F /app/log",
+        ..row("web:tail", &s)
+    };
+    let screen = render(&[log], &ViewOptions::default());
+
+    let line = line_with(&screen, "web:tail");
+    assert!(line.contains("12 l/s") && !line.contains("pps"), "{line}");
+    assert!(line.contains("tail -F /app/log"), "{line}");
 }
