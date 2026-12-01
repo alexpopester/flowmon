@@ -40,6 +40,12 @@ Single local Rust binary. Nothing is installed on remote hosts.
 - **k8s**: two modes:
   - `kubectl debug` with an ephemeral netshoot-style container (kubectl access only)
   - node access: ssh to the node, then `crictl` to find the PID, then nsenter
+  - *Implemented in step 6:*
+    - `kubectl:<ns>/<pod>[/<ctr>][@<context>]` runs `kubectl [--context] debug --namespace <ns> <pod> --stdin --quiet --profile=netadmin --image=<--debug-image, default nicolaka/netshoot> [--target=<ctr>] -- <wrapper> tcpdump …`. No sudo, because the debug container runs as root. kubectl passes the command as arguments, so there's no quoting layer. kubectl runs wherever the hop chain has reached (e.g. `ssh:bastion>kubectl:…`).
+    - Ephemeral containers can't be removed. Each (re)start adds a terminated one to the pod spec.
+    - Line taps use `kubectl exec --stdin [--container]`. `reap` skips kubectl taps, since it would only start another debug container; the wrapper ends the capture when the connection closes.
+    - `crictl:<ns>/<pod>` (after `ssh:<node>`) finds the ready pod sandbox with anchored name and namespace regexes, gets its pid via `inspectp`, then runs nsenter + tcpdump like the docker hop. Packet taps only.
+    - Flags checked against kubectl 1.37 and cri-tools 1.37 help output; behaviour tested only against fakes, since no cluster was available.
 - **Privileges**: assume `sudo -n`. Recognized sudo/auth failures become a clear error state and are not retried.
 
 ## Command construction & quoting
@@ -203,7 +209,7 @@ Targets: Linux and macOS local binary.
 3. ✅ Hop chain + quoting + `flowmon plan`; ssh hops (+ retry with backoff)
 4. ✅ docker/podman nsenter hop; cleanup wrapper + `reap`
 5. ✅ Loss vs previous hop, degraded state, "stops here", `check` headless mode, `--grid`
-6. Line taps; kubectl hops (debug + node modes); `--record`
+6. ✅ Line taps; kubectl hops (debug + node modes); `--record`
 7. (v2) Packet matching / latency; remote helper; gauge taps
 
 ## Open items

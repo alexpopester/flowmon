@@ -309,3 +309,124 @@ fn a_line_tap_in_a_container_uses_exec() {
         "on vm, in docker container web\ndocker exec web sh -c 'tail -F /app/log'"
     );
 }
+
+#[test]
+fn parses_kubectl_hops_with_optional_container_and_context() {
+    let spec: TapSpec = "kubectl:prod/ingest-7d9f|eth0|udp".parse().unwrap();
+    assert_eq!(
+        spec.via,
+        [Hop::Kube {
+            namespace: "prod".into(),
+            pod: "ingest-7d9f".into(),
+            container: None,
+            context: None,
+        }]
+    );
+    assert_eq!(spec.name, "ingest-7d9f:eth0");
+
+    let spec: TapSpec = "ssh:bastion>kubectl:prod/ingest-7d9f/app@eu-1|eth0|"
+        .parse()
+        .unwrap();
+    assert_eq!(
+        spec.via[1],
+        Hop::Kube {
+            namespace: "prod".into(),
+            pod: "ingest-7d9f".into(),
+            container: Some("app".into()),
+            context: Some("eu-1".into()),
+        }
+    );
+    assert_eq!(spec.location(), "bastion", "kubectl runs there");
+
+    let e = err("kubectl:ingest|eth0|");
+    assert!(e.contains("kubectl:<namespace>/<pod>"), "{e}");
+    let e = err("kubectl:a/b>ssh:c|eth0|");
+    assert!(e.contains("last"), "{e}");
+}
+
+#[test]
+fn a_kubectl_tap_captures_from_a_debug_container_in_the_pod() {
+    let spec: TapSpec = "kubectl:prod/ingest/app@eu-1|eth0|udp port 5000"
+        .parse()
+        .unwrap();
+    let capture = Capture::default();
+
+    let cmd = spec.command(&capture);
+
+    let dashdash = cmd.iter().position(|a| a == "--").unwrap();
+    assert_eq!(
+        &cmd[..dashdash],
+        [
+            "kubectl",
+            "--context",
+            "eu-1",
+            "debug",
+            "--namespace",
+            "prod",
+            "ingest",
+            "--stdin",
+            "--quiet",
+            "--profile=netadmin",
+            "--image=nicolaka/netshoot",
+            "--target=app"
+        ]
+    );
+    // Then the wrapper and tcpdump as arguments (no shell in between, so no quoting),
+    // without sudo: the debug container runs as root.
+    assert_eq!(&cmd[dashdash + 1..dashdash + 3], ["sh", "-c"]);
+    assert_eq!(cmd[dashdash + 4], flowmon::spec::MARKER);
+    assert_eq!(cmd[dashdash + 5], "tcpdump");
+    assert_eq!(cmd.last().unwrap(), "udp port 5000");
+}
+
+#[test]
+fn the_debug_image_can_be_changed() {
+    let spec: TapSpec = "kubectl:prod/ingest|eth0|".parse().unwrap();
+    let capture = Capture {
+        debug_image: "registry.local/netshoot:1".into(),
+        ..Capture::default()
+    };
+    assert!(
+        spec.command(&capture)
+            .contains(&"--image=registry.local/netshoot:1".to_string())
+    );
+}
+
+#[test]
+fn a_kubectl_line_tap_execs_in_the_pod_s_container() {
+    let spec = TapSpec::parse_line("kubectl:prod/ingest/app|tail -F /log").unwrap();
+
+    let cmd = spec.command(&Capture::default());
+
+    let dashdash = cmd.iter().position(|a| a == "--").unwrap();
+    assert_eq!(
+        &cmd[..dashdash],
+        [
+            "kubectl",
+            "exec",
+            "--namespace",
+            "prod",
+            "ingest",
+            "--stdin",
+            "--container",
+            "app"
+        ]
+    );
+    assert_eq!(&cmd[cmd.len() - 3..], ["sh", "-c", "tail -F /log"]);
+}
+
+#[test]
+fn a_crictl_hop_captures_in_the_pod_s_network_from_the_node() {
+    let spec: TapSpec = "ssh:node-3>crictl:prod/ingest-7d9f|eth0|".parse().unwrap();
+    assert_eq!(
+        spec.via[1],
+        Hop::Container(Runtime::Crictl, "prod/ingest-7d9f".into())
+    );
+    assert_eq!(spec.name, "ingest-7d9f:eth0");
+
+    let argv = spec.capture_argv(&Capture::default());
+    let rt = argv.iter().position(|a| a == "crictl").expect("runtime");
+    assert_eq!(argv[rt + 1], "prod/ingest-7d9f");
+    let e = err("crictl:ingest|eth0|");
+    assert!(e.contains("crictl:<namespace>/<pod>"), "{e}");
+}

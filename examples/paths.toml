@@ -24,6 +24,14 @@ taps = [
   { name = "ingest log", via = "ingest", kind = "line", cmd = ["tail", "-F", "/var/log/ingest.log"] },
 ]
 
+# A Kubernetes path: a debug container in each pod (needs only kubectl), or the
+# pod's network from its node (ssh + crictl + nsenter, no kubectl needed).
+[path.k8s]
+taps = [
+  { name = "gateway", via = "kubectl:prod/gateway-6f7c9/envoy@eu-1", iface = "eth0", filter = "tcp port 8443" },
+  { name = "ingest pod", via = ["ssh:node-3", "crictl:prod/ingest-7d9f"], iface = "eth0", filter = "udp dst port 5000" },
+]
+
 [path.admin]
 layout = "grid"
 taps = [

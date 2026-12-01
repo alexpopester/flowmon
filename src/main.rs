@@ -21,8 +21,10 @@ usage: flowmon [plan|check|reap] [<config.toml> [<path>]] [options] [-t <tap> ..
                          see docs/design.md for the format
   -t, --tap <spec>       an ad hoc tap: <hops>|<iface>|<filter>, hops joined by '>', e.g.
                          'local|eth0|udp port 5000'  'ssh:jump01>ssh:vm-07|eth0|udp'
-                         hops: local, ssh:<host>, docker:<ctr>, podman:<ctr> (last;
-                         captures in the container's network from its host)
+                         hops: local, ssh:<host>; last, if any: docker:<ctr>,
+                         podman:<ctr> (the container's network, from its host),
+                         kubectl:<ns>/<pod>[/<ctr>][@<context>] (a debug container in
+                         the pod), crictl:<ns>/<pod> (the pod's network, on its node)
   -l, --line <spec>      an ad hoc line tap: <hops>|<command>, counting the lines the
                          command prints (run by sh -c where the tap lives), e.g.
                          'ssh:vm-07>docker:ingest|tail -F /var/log/ingest.log'
@@ -37,6 +39,8 @@ usage: flowmon [plan|check|reap] [<config.toml> [<path>]] [options] [-t <tap> ..
       --no-sudo          run tcpdump directly (cap_net_raw, or logging in as root)
       --tcpdump <path>   tcpdump executable (default: tcpdump)
       --ssh-config <f>   ssh config file for the local ssh (default: ~/.ssh/config)
+      --debug-image <i>  image for kubectl taps' debug containers, with tcpdump
+                         (default: nicolaka/netshoot)
   -h, --help             show this help
 
   plan, --dry-run        print each tap's exact command instead of running it
@@ -119,6 +123,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--no-sudo" => parsed.capture.sudo = false,
             "--tcpdump" => parsed.capture.tcpdump = value(&arg)?,
             "--ssh-config" => parsed.capture.ssh_config = Some(value(&arg)?),
+            "--debug-image" => parsed.capture.debug_image = value(&arg)?,
             "--dry-run" => parsed.mode = Mode::Plan,
             "-h" | "--help" => return Err(String::new()),
             other if other.starts_with('-') => return Err(format!("unknown argument {other:?}")),
@@ -438,6 +443,15 @@ fn reap(paths: &[Path], capture: &Capture) -> ExitCode {
     let mut done: Vec<Vec<String>> = Vec::new();
     let mut failed = false;
     for spec in all_taps(paths) {
+        if !spec.reapable() {
+            println!(
+                "{}: skipped (a kubectl debug container ends with its connection)",
+                spec.name
+                    .rsplit_once(':')
+                    .map_or(spec.name.as_str(), |(p, _)| p)
+            );
+            continue;
+        }
         let cmd = spec.reap_command(capture);
         if done.contains(&cmd) {
             continue;

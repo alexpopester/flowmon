@@ -43,6 +43,26 @@ fn fake_runtime(name: &str) -> FakeRuntime {
         ),
     );
     std::fs::copy(fake.bin.join("docker"), fake.bin.join("podman")).unwrap();
+    // kubectl: record the arguments, then run what follows `--` (as the pod would).
+    script(
+        &fake.bin.join("kubectl"),
+        &format!(
+            "printf '%s\\n' \"$@\" > {}\nwhile [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n",
+            fake.bin.join("kubectl.args").display()
+        ),
+    );
+    // crictl: knows the ready pod prod/ingest (sandbox abc123, pid 4242).
+    script(
+        &fake.bin.join("crictl"),
+        &format!(
+            "printf '%s\\n' \"$@\" >> {}\n\
+             case \"$1 $4 $6\" in\n\
+             'pods ^prod$ ^ingest$') echo abc123;;\n\
+             'inspectp --template abc123') echo 4242;;\n\
+             esac\n",
+            fake.bin.join("crictl.args").display()
+        ),
+    );
     script(
         &fake.bin.join("nsenter"),
         &format!(
@@ -165,4 +185,55 @@ fn a_line_tap_in_a_container_runs_through_exec() {
     wait_for(&tap, "lines", |s| s.total_packets == 2);
     let docker = std::fs::read_to_string(&fake.docker_args).unwrap();
     assert_eq!(docker.lines().take(2).collect::<Vec<_>>(), ["exec", "web"]);
+}
+
+#[test]
+fn a_kubectl_tap_captures_through_a_debug_container() {
+    let fake = fake_runtime("kube-ok");
+    let tcpdump = fake_tcpdump("kube-ok", &three_packets());
+
+    let tap = start(
+        &fake,
+        &tcpdump,
+        "kubectl:prod/ingest/app|eth0|udp port 5000",
+    );
+
+    wait_for(&tap, "packets", |s| s.total_packets == 3);
+    let args = std::fs::read_to_string(fake.bin.join("kubectl.args")).unwrap();
+    let args: Vec<&str> = args.lines().collect();
+    assert_eq!(args[..3], ["debug", "--namespace", "prod"]);
+    assert!(args.contains(&"--target=app"), "{args:?}");
+}
+
+#[test]
+fn a_crictl_tap_finds_the_pod_sandbox_and_enters_its_network() {
+    let fake = fake_runtime("cri-ok");
+    let tcpdump = fake_tcpdump("cri-ok", &three_packets());
+
+    let tap = start(&fake, &tcpdump, "crictl:prod/ingest|eth0|");
+
+    wait_for(&tap, "packets", |s| s.total_packets == 3);
+    let nsenter = std::fs::read_to_string(&fake.nsenter_args).unwrap();
+    assert_eq!(
+        nsenter.lines().take(3).collect::<Vec<_>>(),
+        ["-t", "4242", "-n"]
+    );
+    let crictl = std::fs::read_to_string(fake.bin.join("crictl.args")).unwrap();
+    assert!(
+        crictl.lines().any(|l| l == "^ingest$"),
+        "exact pod name: {crictl}"
+    );
+}
+
+#[test]
+fn a_missing_pod_is_an_error_that_keeps_retrying() {
+    let fake = fake_runtime("cri-missing");
+    let tcpdump = fake_tcpdump("cri-missing", &three_packets());
+
+    let tap = start(&fake, &tcpdump, "crictl:prod/nope|eth0|");
+
+    wait_for(&tap, "error", |s| s.error.is_some());
+    let error = tap.status().error.unwrap();
+    assert!(error.contains("cannot find pod prod/nope"), "{error}");
+    assert!(error.contains("retrying in"), "{error}");
 }

@@ -164,6 +164,8 @@ fn saved_taps_read_back_the_same() {
         "local|lo|udp port 5000",
         "ssh:jump01>ssh:alex@vm-07>docker:ingest|eth0|",
         "podman:relay|eth0|host 10.0.0.1 and \"quoted\" \\ back\\slash\ttab",
+        "ssh:bastion>kubectl:prod/ingest/app@eu-1|eth0|udp",
+        "ssh:node-3>crictl:prod/ingest|eth0|",
     ]
     .iter()
     .map(|t| t.parse().unwrap())
@@ -191,7 +193,7 @@ fn a_saved_path_name_that_needs_quoting_survives() {
 #[test]
 fn the_example_config_parses() {
     let config = parse(include_str!("../examples/paths.toml"));
-    assert_eq!(config.paths.len(), 2);
+    assert_eq!(config.paths.len(), 3);
     assert_eq!(config.paths[0].taps.len(), 5);
 }
 

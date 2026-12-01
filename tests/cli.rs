@@ -553,3 +553,32 @@ fn record_writes_each_tap_to_a_file_named_after_it_and_never_overwrites() {
     assert_eq!(again.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&again.stderr).contains("already exists"));
 }
+
+#[test]
+fn reap_skips_kubectl_taps_and_plan_shows_the_debug_image() {
+    let out = flowmon(&["reap", "-t", "kubectl:prod/ingest|eth0|"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(stdout.contains("ingest: skipped"), "{stdout}");
+
+    let out = flowmon(&[
+        "plan",
+        "--debug-image",
+        "registry.local/netshoot:1",
+        "-t",
+        "kubectl:prod/ingest|eth0|",
+    ]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("# ingest:eth0: on this machine, in pod prod/ingest"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("--image=registry.local/netshoot:1"),
+        "{stdout}"
+    );
+}

@@ -10,14 +10,29 @@ pub enum Hop {
     Local,
     /// `ssh <host>` (as written: `user@host` and `~/.ssh/config` aliases both work).
     Ssh(String),
-    /// A container on the host reached so far. Must be the last hop.
+    /// A container on the host reached so far. Must be the last hop. For crictl, the
+    /// name is `<namespace>/<pod>`.
     Container(Runtime, String),
+    /// A Kubernetes pod, through `kubectl` on the host reached so far: an ephemeral
+    /// debug container in the pod (packet taps) or `kubectl exec` (line taps). Must be
+    /// the last hop.
+    Kube {
+        namespace: String,
+        pod: String,
+        /// The container to target (default: the pod's default container).
+        container: Option<String>,
+        /// The kubeconfig context (default: the current one).
+        context: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Runtime {
     Docker,
     Podman,
+    /// A Kubernetes node's container runtime, for a pod's network (node access, no
+    /// kubectl needed).
+    Crictl,
 }
 
 impl Runtime {
@@ -25,6 +40,7 @@ impl Runtime {
         match self {
             Runtime::Docker => "docker",
             Runtime::Podman => "podman",
+            Runtime::Crictl => "crictl",
         }
     }
 }
@@ -34,7 +50,7 @@ impl Hop {
     /// move the capture to another machine).
     fn host(&self) -> Option<&str> {
         match self {
-            Hop::Local | Hop::Container(..) => None,
+            Hop::Local | Hop::Container(..) | Hop::Kube { .. } => None,
             Hop::Ssh(dest) => Some(dest.rsplit('@').next().unwrap_or(dest)),
         }
     }
@@ -71,6 +87,8 @@ pub struct Capture {
     pub tcpdump: String,
     /// `ssh -F <file>` for the ssh that runs on this machine (tests; non-default configs).
     pub ssh_config: Option<String>,
+    /// Image of the ephemeral container kubectl taps capture from (needs tcpdump).
+    pub debug_image: String,
 }
 
 impl Default for Capture {
@@ -80,6 +98,7 @@ impl Default for Capture {
             local_root: false,
             tcpdump: "tcpdump".into(),
             ssh_config: None,
+            debug_image: "nicolaka/netshoot".into(),
         }
     }
 }
@@ -102,13 +121,57 @@ const SSH_OPTS: [&str; 9] = [
 /// invocation (`-J` for all but the last).
 enum Segment<'a> {
     Ssh(Vec<&'a str>),
+    Kube(&'a Hop),
 }
 
 impl Segment<'_> {
     /// Wrap `inner` so it runs at the far end of this segment. `local` is true for the
     /// segment that runs on this machine.
-    fn wrap(&self, inner: Vec<String>, capture: &Capture, local: bool) -> Vec<String> {
+    fn wrap(&self, inner: Vec<String>, capture: &Capture, local: bool, line: bool) -> Vec<String> {
         match self {
+            Segment::Kube(Hop::Kube {
+                namespace,
+                pod,
+                container,
+                context,
+            }) => {
+                let mut argv: Vec<String> = vec!["kubectl".into()];
+                if let Some(ctx) = context {
+                    argv.extend(["--context".into(), ctx.clone()]);
+                }
+                // kubectl passes the command on as arguments: no shell, no quoting.
+                if line {
+                    argv.extend(
+                        ["exec", "--namespace", namespace, pod, "--stdin"].map(String::from),
+                    );
+                    if let Some(c) = container {
+                        argv.extend(["--container".into(), c.clone()]);
+                    }
+                } else {
+                    // An ephemeral container in the pod shares its network; it can't be
+                    // removed afterwards, but stops when the capture does.
+                    argv.extend(
+                        [
+                            "debug",
+                            "--namespace",
+                            namespace,
+                            pod,
+                            "--stdin",
+                            "--quiet",
+                            "--profile=netadmin",
+                        ]
+                        .map(String::from),
+                    );
+                    argv.push(format!("--image={}", capture.debug_image));
+                    if let Some(c) = container {
+                        argv.push(format!("--target={c}"));
+                    }
+                }
+                argv.push("--".into());
+                argv.extend(inner);
+                argv
+            }
+            Segment::Kube(_) => unreachable!("only built from kubectl hops"),
             Segment::Ssh(dests) => {
                 let mut argv: Vec<String> = vec!["ssh".into()];
                 argv.extend(SSH_OPTS.map(String::from));
@@ -135,6 +198,7 @@ fn segments(via: &[Hop]) -> Vec<Segment<'_>> {
         match hop {
             // A container tap's capture runs on the container's host (see `capture_argv`).
             Hop::Local | Hop::Container(..) => {}
+            Hop::Kube { .. } => out.push(Segment::Kube(hop)),
             Hop::Ssh(dest) => match out.last_mut() {
                 Some(Segment::Ssh(dests)) => dests.push(dest),
                 _ => out.push(Segment::Ssh(vec![dest])),
@@ -174,10 +238,15 @@ const WRAPPER: &str = concat!(
 /// rootless podman), then with it.
 const ENTER_CONTAINER: &str = concat!(
     "rt=$1 ctr=$2 su=$3; shift 3; ",
-    "inspect() { \"$@\" container inspect --format '{{.State.Pid}}' \"$ctr\"; }; ",
+    "inspect() { if [ \"$rt\" = crictl ]; then ",
+    // crictl: the pod sandbox's pid (its containers share its network).
+    "id=$(\"$@\" pods -q --namespace \"^${ctr%%/*}\\$\" --name \"^${ctr#*/}\\$\" --state ready | head -n 1) ",
+    "&& [ -n \"$id\" ] && \"$@\" inspectp --output go-template --template '{{.info.pid}}' \"$id\"; ",
+    "else \"$@\" container inspect --format '{{.State.Pid}}' \"$ctr\"; fi; }; ",
     "if [ \"$su\" = sudo ]; then pid=$(inspect \"$rt\" 2>/dev/null || inspect sudo -n \"$rt\"); ",
     "else pid=$(inspect \"$rt\"); fi ",
-    "|| { echo \"$0: cannot find container $ctr ($rt container inspect failed)\" >&2; exit 1; }; ",
+    "|| { what=container; [ \"$rt\" = crictl ] && what=pod; ",
+    "echo \"$0: cannot find $what $ctr ($rt lookup failed)\" >&2; exit 1; }; ",
     "[ \"$pid\" -gt 0 ] 2>/dev/null ",
     "|| { echo \"$0: container $ctr is not running\" >&2; exit 1; }; ",
     "if [ \"$su\" = sudo ]; then set -- sudo -n nsenter -t \"$pid\" -n \"$@\"; ",
@@ -230,8 +299,14 @@ impl TapSpec {
             );
         }
         let mut what: Vec<String> = self.sudo(capture).iter().map(|s| s.to_string()).collect();
+        if let Some(Hop::Kube { namespace, pod, .. }) = self.via.last() {
+            place += &format!(", in pod {namespace}/{pod} (kubectl debug container)");
+        }
         if let Some(Hop::Container(runtime, name)) = self.via.last() {
-            place += &format!(", in {} container {name}'s network", runtime.command());
+            place += &match runtime {
+                Runtime::Crictl => format!(", in pod {name}'s network"),
+                _ => format!(", in {} container {name}'s network", runtime.command()),
+            };
             what.extend(["nsenter", "-t", &format!("<pid of {name}>"), "-n"].map(String::from));
         }
         what.extend(self.tcpdump_argv(capture));
@@ -249,7 +324,8 @@ impl TapSpec {
     fn at_location(&self, mut cmd: Vec<String>, capture: &Capture) -> Vec<String> {
         let segments = segments(&self.via);
         for (i, segment) in segments.iter().enumerate().rev() {
-            cmd = segment.wrap(cmd, capture, i == 0);
+            let line = matches!(self.kind, Kind::Line(_));
+            cmd = segment.wrap(cmd, capture, i == 0, line);
         }
         cmd
     }
@@ -263,7 +339,11 @@ impl TapSpec {
 
     fn sudo(&self, capture: &Capture) -> &'static [&'static str] {
         let remote = self.via.iter().any(|h| matches!(h, Hop::Ssh(_)));
-        if capture.sudo && (remote || !capture.local_root) {
+        // A kubectl debug container runs as root.
+        let in_pod = matches!(self.via.last(), Some(Hop::Kube { .. }));
+        if in_pod {
+            &[]
+        } else if capture.sudo && (remote || !capture.local_root) {
             &["sudo", "-n"]
         } else {
             &[]
@@ -387,6 +467,11 @@ impl TapSpec {
         name: Option<String>,
     ) -> Result<TapSpec, SpecError> {
         check_container_last(&via)?;
+        if let Some(Hop::Container(Runtime::Crictl, _)) = via.last() {
+            return Err(SpecError(
+                "line taps can't use a crictl hop: use kubectl:<namespace>/<pod>".into(),
+            ));
+        }
         if cmd.is_empty() || cmd[0].is_empty() {
             return Err(SpecError("a line tap needs a command".into()));
         }
@@ -420,7 +505,9 @@ impl TapSpec {
     /// The container, or the last host: for names.
     fn place(&self) -> &str {
         match self.via.last() {
+            Some(Hop::Container(Runtime::Crictl, name)) => name.rsplit('/').next().unwrap_or(name),
             Some(Hop::Container(_, name)) => name,
+            Some(Hop::Kube { pod, .. }) => pod,
             _ => self.location(),
         }
     }
@@ -442,10 +529,13 @@ impl TapSpec {
 }
 
 fn check_container_last(via: &[Hop]) -> Result<(), SpecError> {
-    match via.iter().position(|h| matches!(h, Hop::Container(..))) {
-        Some(i) if i + 1 != via.len() => {
-            Err(SpecError("a container hop must be the last hop".into()))
-        }
+    match via
+        .iter()
+        .position(|h| matches!(h, Hop::Container(..) | Hop::Kube { .. }))
+    {
+        Some(i) if i + 1 != via.len() => Err(SpecError(
+            "a container or kubectl hop must be the last hop".into(),
+        )),
         _ => Ok(()),
     }
 }
@@ -477,6 +567,39 @@ impl FromStr for Hop {
                     name => Ok(Hop::Container(runtime, name.to_string())),
                 }
             }
+            Some(("crictl", pod)) => match pod.trim().split_once('/') {
+                Some((ns, name)) if !ns.is_empty() && !name.is_empty() && !name.contains('/') => {
+                    Ok(Hop::Container(Runtime::Crictl, pod.trim().to_string()))
+                }
+                _ => Err(SpecError(format!(
+                    "hop {s:?}: expected crictl:<namespace>/<pod>"
+                ))),
+            },
+            Some(("kubectl", target)) => {
+                let usage = || {
+                    SpecError(format!(
+                        "hop {s:?}: expected kubectl:<namespace>/<pod>[/<container>][@<context>]"
+                    ))
+                };
+                let (target, context) = match target.trim().split_once('@') {
+                    Some((t, c)) if !c.is_empty() => (t, Some(c.to_string())),
+                    Some(_) => return Err(usage()),
+                    None => (target.trim(), None),
+                };
+                let parts: Vec<&str> = target.split('/').collect();
+                if parts.iter().any(|p| p.is_empty()) {
+                    return Err(usage());
+                }
+                match parts.as_slice() {
+                    [ns, pod] | [ns, pod, _] => Ok(Hop::Kube {
+                        namespace: ns.to_string(),
+                        pod: pod.to_string(),
+                        container: parts.get(2).map(|c| c.to_string()),
+                        context,
+                    }),
+                    _ => Err(usage()),
+                }
+            }
             _ => Err(SpecError(format!("unknown or unsupported hop {s:?}"))),
         }
     }
@@ -489,6 +612,21 @@ impl std::fmt::Display for Hop {
             Hop::Local => f.write_str("local"),
             Hop::Ssh(dest) => write!(f, "ssh:{dest}"),
             Hop::Container(runtime, name) => write!(f, "{}:{name}", runtime.command()),
+            Hop::Kube {
+                namespace,
+                pod,
+                container,
+                context,
+            } => {
+                write!(f, "kubectl:{namespace}/{pod}")?;
+                if let Some(c) = container {
+                    write!(f, "/{c}")?;
+                }
+                if let Some(c) = context {
+                    write!(f, "@{c}")?;
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -504,5 +642,13 @@ impl TapSpec {
                 _ => crate::shell::join(cmd.iter().map(String::as_str)),
             },
         }
+    }
+}
+
+impl TapSpec {
+    /// Whether `flowmon reap` can reach this tap's leftovers. Not through kubectl: that
+    /// would start another debug container rather than look inside the old one.
+    pub fn reapable(&self) -> bool {
+        !matches!(self.via.last(), Some(Hop::Kube { .. }))
     }
 }
