@@ -1,5 +1,7 @@
 # flowmon
 
+[![CI](https://github.com/alexpopester/flowmon/actions/workflows/ci.yml/badge.svg)](https://github.com/alexpopester/flowmon/actions/workflows/ci.yml)
+
 Watch many packet captures along a data path at once, and see where the traffic stops.
 
 flowmon runs tcpdump at each hop of a path, on your machine, over ssh, in containers or in Kubernetes pods. For each hop it shows whether traffic is arriving, at what rate, how much was lost since the hop before, and how long it took to get there:
@@ -61,6 +63,8 @@ just check       # fmt, clippy, tests
 just test-real   # also real tcpdump and netem tests, in a throwaway user + network namespace
 just deny        # dependency policy (cargo-deny)
 ```
+
+CI (`.github/workflows/ci.yml`) runs all three, plus `nix build` of the default and static packages, on every push to main and every pull request.
 
 Dependencies are kept minimal. Each one is justified in `Cargo.toml`.
 

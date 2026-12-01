@@ -1,0 +1,72 @@
+# Same commands as local development (`nix develop` + `just`), so CI uses the flake's
+# toolchain, tcpdump and sshd. Actions are pinned to commit SHAs (supply-chain policy:
+# a moved tag can't change what runs here); the comment names the release.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: fmt, clippy, tests, real captures
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'flake.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+
+      - name: fmt, clippy, tests
+        run: nix develop -c just check
+
+      # `just test-real` runs real tcpdump and netem tests as root in a throwaway user +
+      # network namespace. Ubuntu 24.04 blocks unprivileged user namespaces through
+      # AppArmor, and netem may live in linux-modules-extra.
+      - name: Allow user namespaces, load netem
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          sudo modprobe sch_netem || {
+            sudo apt-get update -q
+            sudo apt-get install -y -q "linux-modules-extra-$(uname -r)"
+            sudo modprobe sch_netem
+          }
+      - name: Real tcpdump and netem tests
+        run: nix develop -c just test-real
+
+  deny:
+    name: dependency policy (cargo-deny)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+      - run: nix develop -c just deny
+
+  nix-build:
+    name: nix build (default + static)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+      # The default package runs the hermetic test suite in the build sandbox.
+      - run: nix build -L
+      - run: nix build -L .#static
+      - name: The static binary runs
+        run: ./result/bin/flowmon --version
