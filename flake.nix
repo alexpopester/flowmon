@@ -11,7 +11,7 @@
       let
         pkgs = nixpkgs.legacyPackages.${system};
 
-        flowmon = pkgs.rustPlatform.buildRustPackage {
+        mkFlowmon = p: extra: p.rustPlatform.buildRustPackage ({
           pname = "flowmon";
           version = "0.1.0";
           src = pkgs.lib.cleanSource ./.;
@@ -26,9 +26,21 @@
             license = with pkgs.lib.licenses; [ mit asl20 ];
             mainProgram = "flowmon";
           };
-        };
+        } // extra);
+
+        flowmon = mkFlowmon pkgs { };
       in {
-        packages.default = flowmon;
+        packages = {
+          default = flowmon;
+        } // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          # Release binaries: statically linked (musl), so they run on any Linux. The
+          # tests run in the default build.
+          static = mkFlowmon pkgs.pkgsStatic { doCheck = false; };
+        } // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
+          static-aarch64 = mkFlowmon pkgs.pkgsCross.aarch64-multiplatform.pkgsStatic {
+            doCheck = false;
+          };
+        };
 
         devShells.default = pkgs.mkShell {
           packages = with pkgs; [

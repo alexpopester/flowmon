@@ -8,32 +8,35 @@ A terminal display that runs many packet captures ("taps") along a data path at 
 
 Single local Rust binary. Nothing is installed on remote hosts.
 
+For using it, see the [README](../README.md) and the [quickstart](quickstart.md). This document records how it works and why. Sections marked *Implemented in step N* describe what was built; the build order at the end shows where things stand.
+
 ## Scope
 
 | v1 | v2 |
 |---|---|
-| tcpdump taps over local / ssh / docker / podman / kubectl hops | ✅ Packet matching (exact loss + per-hop latency) |
-| Rate, states, "stops here", loss estimated from rate difference vs previous hop | Optional remote helper binary for high rates |
-| Ordered chains + free grid, multiple paths as tabs | ✅ Gauge taps (extract a number from output) |
-| Line taps (any command; one line = one event) | |
-| `plan`, `check`, `reap`, `--record` | |
+| ✅ tcpdump taps over local / ssh / docker / podman / kubectl / crictl hops | ✅ Packet matching (exact loss + per-hop latency) |
+| ✅ Rate, states, "stops here", loss estimated from rate difference vs previous hop | Optional remote helper binary for high rates (waiting for a real run to show it's needed) |
+| ✅ Ordered chains + free grid, multiple paths as tabs | ✅ Gauge taps (extract a number from output) |
+| ✅ Line taps (any command; one line = one event) | |
+| ✅ `plan`, `check`, `reap`, `--record` | |
 
 ## Concepts
 
-- **Tap**: one capture, made of a *location* (hop chain), an *interface*, a *filter*, and a *kind* (`pcap` or `line`).
+- **Tap**: one capture, made of a *location* (hop chain) and a *kind*: `pcap` (an *interface* and a *filter*), `line` or `gauge` (a command).
 - **Hop chain** (`via`): ordered list of hops; each hop wraps the command of the next.
   - `local`
   - `ssh:<host>` — the system `ssh` binary, so `~/.ssh/config`, ProxyJump, agent and ControlMaster all apply
-  - `docker:<ctr>` / `podman:<ctr>`
-  - `kubectl:<ns>/<pod>[/<ctr>]`
+  - `docker:<ctr>` / `podman:<ctr>` (last hop only)
+  - `kubectl:<ns>/<pod>[/<ctr>][@<context>]` (last hop only)
+  - `crictl:<ns>/<pod>` (last hop only, after `ssh:<node>`)
 - **Path**: named, ordered list of taps (`layout = "chain"`) or unordered (`layout = "grid"`).
 - **Location alias**: a named hop chain that taps can reuse.
 
 ## Capture strategy
 
-- **pcap taps**: `sudo -n tcpdump -i <if> -Q <dir> -s 128 -U -w - '<filter>'`. The pcap stream is parsed locally, giving exact packet and byte counts.
-  - Direction defaults to `in`; `direction = "in" | "out" | "both"` per tap. Warn when `-i any` is used, because forwarded traffic gets counted twice.
-  - `snaplen` can be set per tap; there is an optional per-tap packet cap and a warning when a tap's stream gets heavy.
+- **pcap taps**: `sudo -n tcpdump -i <if> -Q in -s 128 -U --immediate-mode -w - '<filter>'`. The pcap stream is parsed locally, giving exact packet and byte counts.
+  - Only incoming traffic is counted (`-Q in`), so a packet passing through a host is counted once, at the interface it arrives on.
+  - *Planned but not built:* a per-tap `direction` (in / out / both), a per-tap `snaplen`, a per-tap packet cap, a warning when a tap's stream gets heavy, and a warning for `-i any`.
 - **Containers (docker/podman)**: a pcap tap does **not** exec into the container. It resolves the container PID on its host and runs `sudo nsenter -t <pid> -n tcpdump ...` there, so the image needs no tcpdump. Line taps use plain `exec`.
   - *Implemented in step 4:* `docker:<ctr>` / `podman:<ctr>` must be the last hop, and the tap is named after the container. The PID comes from `<runtime> container inspect --format '{{.State.Pid}}'`, tried without sudo first (docker group, rootless podman) and then with `sudo -n`. A missing or stopped container gets its own message and is retried, since it may come back.
   - `plan` prints a readable summary above each command, e.g. `on vm-07 (via jump01), in docker container ingest's network` / `sudo -n nsenter -t <pid of ingest> -n tcpdump …`.
@@ -112,7 +115,7 @@ Commands are built as **argv lists**, never as strings. At each ssh boundary the
   - Degraded = flowing with loss ≥ 20%. Shown as a ◐ dot and `⚠ −74%`; a loss under 20% shows as a grey `−5%`.
   - "Stops here" needs at least one flowing hop before it, so a chain where nothing flows yet (e.g. just started) blames nobody.
   - `--grid` turns off loss and "stops here" for taps that aren't in path order.
-  - `expect_pps` waits for the TOML config.
+  - `expect_pps` (config only) makes a flowing tap degraded below that rate.
 - **`check`** (implemented): runs headless for `--for` (default 10 s), prints one final table, then `OK: all N taps flowing`, or `FAIL: relay:eth0 never (flow stops here), …` and exit 1. Never/idle/error fail the check; degraded only prints a `WARN:` line, because loss is an estimate.
 - **Loss (v2)**, *implemented in step 7* (`src/ident.rs`, `src/matching.rs`, both pure). It is always on, with no config; this replaces the earlier plan of opt-in `match = "payload"`.
   - **Fingerprint**: every IP packet gets a fingerprint built only from what survives the path. Addresses, ports, TTL, checksums and the link header are left out, because NAT, routing and the capture point (`eth0` vs `-i any`) change them. It hashes:
@@ -139,28 +142,32 @@ Commands are built as **argv lists**, never as strings. At each ssh boundary the
 ## UI
 
 ```
- PATH: telemetry-ingest                                     ⏸ p  ⏎ drill  q quit
- ──────────────────────────────────────────────────────────────────────────────
-  ● sensor-gw   eth1  udp dst 5000      1.2k pps  9.8 Mb/s  ▁▃▅▇▇▆▇█  0.1s ago
-        │
-  ● fw-01       bond0 udp dst 5000      1.2k pps  9.8 Mb/s  ▁▃▅▇▇▆▇█  0.1s ago
-        │
-  ◐ relay-a     ens3  udp dst 5000       310 pps  2.5 Mb/s  ▇▆▃▂▁▁▂▁  0.4s ago  ⚠ -74%
-        │
-  ○ ingest-01   eth0  port 5000            0 pps      —     ________  never     ✖ STOPS HERE
+ PATH: telemetry-ingest                       ↑↓ select  p pause  s bits/bytes  q quit
+ ──────────────────────────────────────────────────────────────────────────────────────
+ ● sensor-gw  eth1   udp dst port 5000   1.2k pps   9.8 Mb/s  ▁▃▅▇▇▆▇█▇█  0.1s ago
+   │
+ ● fw-01      bond0  udp dst port 5000   1.2k pps   9.8 Mb/s  ▁▃▅▇▇▆▇█▇█  0.1s ago    0.21ms
+   │
+ ◐ relay-a    ens3   udp dst port 5000    310 pps   2.5 Mb/s  ▇▆▃▂▁▁▂▁▁▂  0.4s ago  ⚠ −74% · 1.3ms
+   │
+ ○ ingest-01  eth0   udp dst port 5000      0 pps      0 b/s              never     ✖ STOPS HERE
+   │
+ ● conns      gauge  ss -tn | wc -l            42             ▃▄▄▅▆▇▇█▇█  2.1s ago
 ```
+
+Dots: ● flowing, ◐ degraded, ◌ idle, ○ never, ✖ error (with the last stderr line on the next row). A line tap shows `l/s`; a gauge shows its value instead of a rate.
 
 Keys:
 
 | Key | Action |
 |---|---|
-| `↑↓` | select a tap |
-| `⏎` | drill-down: stderr tail + top 5 src→dst pairs |
-| `r` | restart the tap |
-| `p` | pause |
+| `↑↓` / `j k` | select a tap |
+| `p` | pause the display (taps keep counting) |
 | `s` | toggle bits/bytes |
-| `1-9` / `Tab` | switch path |
-| `q` | quit (runs cleanup) |
+| `1-9` / `Tab` / `Shift-Tab` | switch path |
+| `q` / `Esc` / `Ctrl-C` | quit (stops every capture) |
+
+*Planned but not built:* `⏎` drill-down (stderr tail, top 5 src→dst pairs) and `r` to restart one tap.
 
 ## CLI
 
@@ -169,7 +176,7 @@ flowmon path.toml [path-name]               # run a saved path (all paths as tab
 flowmon -t 'ssh:jump01>ssh:vm-07>docker:ingest|eth0|udp port 5000' \
         -t 'local|lo|tcp port 80'           # ad hoc taps; --save file.toml to keep them
 flowmon plan path.toml                      # print final commands per tap
-flowmon check path.toml --for 10s           # headless; exit 1 if any hop is never/idle
+flowmon check path.toml --for 10            # headless; exit 1 if any hop is never/idle
 flowmon reap [path.toml | -t ...]           # kill leftover remote captures
 flowmon ... --record dir/                   # also write dir/<tap>.pcap
 flowmon -l 'ssh:vm|journalctl -f'              # line tap: lines per second
@@ -218,12 +225,12 @@ Each capture runs in its **own process group**. That way stopping a tap reaches 
 
 Extra flags: `--no-sudo` (tcpdump has `cap_net_raw`) and `--tcpdump <path>`. sudo is skipped automatically when already root.
 
-Targets: Linux and macOS local binary.
+Targets: Linux. macOS was planned but is untested; its tcpdump gives `-Q` a different meaning, so pcap taps would need work there.
 
 ## Testing
 
 1. **Unit**: quoting (nested round-trips), pcap parser (incl. both endiannesses, nanosecond pcap), rate/state logic using a fake clock.
-2. **Replay transport**: feeds pcap files at real speed, so the UI can be developed offline.
+2. **Fake captures**: stand-in `tcpdump` scripts that replay pcap fixtures, used by the tap, CLI, container and TUI (pseudo-terminal) tests.
 3. **Real tcpdump** (`just test-real`): runs as root inside a throwaway user + network namespace (`unshare -rn`). That gives real captures on a private loopback with no sudo. Linux only.
 4. **Real ssh** (`tests/ssh.rs`): each test starts its own unprivileged `sshd` on a random localhost port with throwaway keys and its own ssh config. It covers one hop, three hops via ProxyJump, awkward filters arriving byte-for-byte, and auth failures. Skipped when sshd is missing (e.g. in the nix sandbox).
 5. **Containers** (`tests/container.rs`): stand-in `docker`/`podman`/`nsenter` first on PATH, so the lookup script and its error paths run for real. Under `just test-real` a process in its own network namespace stands in for the container, and real `nsenter` + `tcpdump` must see its traffic while a host tap sees none.
@@ -243,6 +250,11 @@ Targets: Linux and macOS local binary.
 
 ## Open items
 
-- Confirm the name is free on crates.io before publishing.
-- Corporate policy on uploading a helper binary (v2).
-- Whether paths with encryption between hops make payload matching unusable (v2).
+- **Not yet tried for real** (see the checklist in the [quickstart](quickstart.md)):
+  - sudo passing the stop signal on to a remote tcpdump;
+  - Kubernetes, both the kubectl and the crictl hops;
+  - rootless podman;
+  - packet matching across real hosts and NAT.
+- **Remote helper (v2):** wait until a real run shows ssh or tcpdump can't keep up (`check` with a known `expect_pps` will show it). That's also when to settle any company policy on copying a helper binary to hosts.
+- **Encryption between hops:** TLS doesn't matter, because its payload is the same at every hop. IPsec or WireGuard between two taps gives different bytes on each side, so those hops fall back to the `≈` estimate. Tapping inside the tunnel endpoints avoids that.
+- **crates.io:** check the name is free before publishing there.

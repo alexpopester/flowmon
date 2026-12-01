@@ -409,7 +409,11 @@ fn a_gauge_command_that_prints_once_is_rerun_at_its_interval() {
 
     let tap = Tap::start_with(argv(&["sh", "-c", &script]), opts);
 
-    // With the restart backoff (1 s, then 2 s) it would get to 2 at most.
-    wait_until("5 runs", || tap.status().value.is_some_and(|v| v >= 5.0));
+    // The restart backoff would start runs at 0, 1, 3 and 7 s: 4 at most within 10 s.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !tap.status().value.is_some_and(|v| v >= 5.0) {
+        assert!(Instant::now() < deadline, "5 runs: {:?}", tap.status());
+        std::thread::sleep(Duration::from_millis(10));
+    }
     assert_eq!(tap.status().error, None);
 }

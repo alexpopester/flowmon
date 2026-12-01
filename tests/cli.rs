@@ -709,3 +709,15 @@ fn a_gauge_between_two_hops_does_not_stop_packet_matching_across_it() {
         .expect(&stdout);
     assert!(row.contains("−30% · 3.0ms"), "{stdout}");
 }
+
+#[test]
+fn version_prints_the_crate_version() {
+    for flag in ["--version", "-V"] {
+        let out = flowmon(&[flag]);
+        assert!(out.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            format!("flowmon {}", env!("CARGO_PKG_VERSION"))
+        );
+    }
+}

@@ -3,6 +3,8 @@ name = "flowmon"
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/alexpopester/flowmon"
+readme = "README.md"
 description = "Watch many packet captures along a data path at once"
 
 # Dependency policy: every entry needs a reason. See deny.toml for banned crates.

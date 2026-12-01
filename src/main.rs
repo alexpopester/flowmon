@@ -47,6 +47,7 @@ usage: flowmon [plan|check|reap] [<config.toml> [<path>]] [options] [-t <tap> ..
       --debug-image <i>  image for kubectl taps' debug containers, with tcpdump
                          (default: nicolaka/netshoot)
   -h, --help             show this help
+  -V, --version          show the version
 
   plan, --dry-run        print each tap's exact command instead of running it
   check                  headless: run --for <secs> (default 10), print the table, and
@@ -297,6 +298,13 @@ impl Running {
 }
 
 fn main() -> ExitCode {
+    if std::env::args()
+        .skip(1)
+        .any(|a| a == "--version" || a == "-V")
+    {
+        println!("flowmon {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
     let paths = match parse_args(std::env::args().skip(1)).and_then(|a| {
         let paths = load_paths(&a)?;
         Ok((a, paths))
