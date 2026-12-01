@@ -190,7 +190,14 @@ fn a_recording_reads_back_with_tcpdump_itself() {
         .output()
         .unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(text.lines().count(), 7, "{text}");
-    assert!(text.lines().all(|l| l.contains(&format!(".{port}: UDP"))), "{text}");
+    assert!(
+        text.lines().all(|l| l.contains(&format!(".{port}: UDP"))),
+        "{text}"
+    );
 }
