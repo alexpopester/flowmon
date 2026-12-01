@@ -1,3 +1,4 @@
+use flowmon::chain::Verdict;
 use flowmon::meter::{Snapshot, TapState};
 use flowmon::view::{self, Row, ViewOptions};
 use ratatui::Terminal;
@@ -14,6 +15,7 @@ fn snap(state: TapState, pps: f64, bps: f64) -> Snapshot {
             _ => Some(Duration::from_millis(100)),
         },
         history: vec![1, 2, 3, 4, 5, 6, 7, 8, 8, 8],
+        recent_packets: 0,
         total_packets: 0,
         total_bytes: 0,
         error: None,
@@ -26,6 +28,7 @@ fn row<'a>(name: &'a str, status: &'a Snapshot) -> Row<'a> {
         iface: "eth1",
         filter: "udp dst port 5000",
         status,
+        verdict: Verdict::default(),
     }
 }
 
@@ -181,4 +184,65 @@ fn the_header_names_the_path_and_shows_when_paused() {
     assert!(header.contains("telemetry-ingest"), "{header}");
     assert!(header.contains("PAUSED"), "{header}");
     assert!(header.contains("q quit"), "{header}");
+}
+
+#[test]
+fn a_degraded_hop_shows_its_loss_as_a_warning() {
+    let s = snap(TapState::Flowing, 310.0, 2_500_000.0);
+    let degraded = Row {
+        verdict: Verdict {
+            loss: Some(0.74),
+            degraded: true,
+            stops_here: false,
+        },
+        ..row("relay-a", &s)
+    };
+    let screen = render(&[degraded], &ViewOptions::default());
+
+    let line = line_with(&screen, "relay-a");
+    assert!(line.contains("◐"), "{line}");
+    assert!(line.contains("⚠ −74%"), "{line}");
+}
+
+#[test]
+fn a_small_loss_is_shown_quietly_and_a_gain_not_at_all() {
+    let s = snap(TapState::Flowing, 1200.0, 9_800_000.0);
+    let lossy = Row {
+        verdict: Verdict {
+            loss: Some(0.05),
+            ..Verdict::default()
+        },
+        ..row("fw-01", &s)
+    };
+    let gain = Row {
+        verdict: Verdict {
+            loss: Some(-0.3),
+            ..Verdict::default()
+        },
+        ..row("fw-02", &s)
+    };
+    let screen = render(&[lossy, gain], &ViewOptions::default());
+
+    let lossy = line_with(&screen, "fw-01");
+    assert!(lossy.contains("−5%") && !lossy.contains('⚠'), "{lossy}");
+    assert!(lossy.contains('●'), "still plain flowing: {lossy}");
+    let gain = line_with(&screen, "fw-02");
+    assert!(!gain.contains('%'), "{gain}");
+}
+
+#[test]
+fn the_hop_where_the_flow_stops_says_so() {
+    let up = snap(TapState::Flowing, 1200.0, 9_800_000.0);
+    let down = snap(TapState::Never, 0.0, 0.0);
+    let stopped = Row {
+        verdict: Verdict {
+            stops_here: true,
+            ..Verdict::default()
+        },
+        ..row("ingest-01", &down)
+    };
+    let screen = render(&[row("sensor-gw", &up), stopped], &ViewOptions::default());
+
+    assert!(line_with(&screen, "ingest-01").contains("✖ STOPS HERE"));
+    assert!(!line_with(&screen, "sensor-gw").contains("STOPS"));
 }

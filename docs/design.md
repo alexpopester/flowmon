@@ -74,6 +74,14 @@ Commands are built as **argv lists**, never as strings. At each ssh boundary the
 - Rate is measured over a 1s window, with a ~10s sparkline.
 - **Loss (v1)** = rate difference vs the previous hop in a chain, shown as `−74%`. It's an estimate, and it's only meaningful when adjacent filters select the same traffic.
 - **"Stops here"** marks the first hop in a chain that is not flowing while the hops before it are.
+- *Implemented in step 5* (`src/chain.rs`, pure):
+  - Loss compares each hop with the one before it, using `recent_packets`: packets in the 5 s before the current 100 ms bucket. Per-second history can't be used for this, because each tap counts seconds from its own start time, so their second boundaries don't line up. A window ending at "now" lines up across taps to within 100 ms.
+  - No loss figure when the hop before saw fewer than 10 packets (too noisy). A negative loss (more traffic downstream) is never shown and never counts as degraded.
+  - Degraded = flowing with loss ≥ 20%. Shown as a ◐ dot and `⚠ −74%`; a loss under 20% shows as a grey `−5%`.
+  - "Stops here" needs at least one flowing hop before it, so a chain where nothing flows yet (e.g. just started) blames nobody.
+  - `--grid` turns off loss and "stops here" for taps that aren't in path order.
+  - `expect_pps` waits for the TOML config.
+- **`check`** (implemented): runs headless for `--for` (default 10 s), prints one final table, then `OK: all N taps flowing`, or `FAIL: relay:eth0 never (flow stops here), …` and exit 1. Never/idle/error fail the check; degraded only prints a `WARN:` line, because loss is an estimate.
 - **Loss (v2)** is opt-in per path (`match = "payload"`, `payload_offset`): a fingerprint hash per packet, matched across hops. This gives exact loss and, with roughly synced clocks, per-hop latency.
 
 ## Failure behavior
@@ -170,7 +178,7 @@ Targets: Linux and macOS local binary.
 2. ✅ ratatui chain view with states + sparklines
 3. ✅ Hop chain + quoting + `flowmon plan`; ssh hops (+ retry with backoff)
 4. ✅ docker/podman nsenter hop; cleanup wrapper + `reap`
-5. Loss vs previous hop, degraded state, `check` headless mode
+5. ✅ Loss vs previous hop, degraded state, "stops here", `check` headless mode, `--grid`
 6. Line taps; kubectl hops (debug + node modes); `--record`
 7. (v2) Packet matching / latency; remote helper; gauge taps
 

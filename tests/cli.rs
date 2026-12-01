@@ -220,3 +220,77 @@ fn a_capture_dies_with_flowmon_even_when_flowmon_is_killed_outright() {
 
     wait_until("capture stopped after SIGKILL", || !alive(&pid));
 }
+
+/// A tcpdump that streams three packets, except on interface `dead`: nothing there.
+fn fake_tcpdump_dead_on(name: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let flowing = tmp(&format!("{name}-flowing.pcap"));
+    let empty = tmp(&format!("{name}-empty.pcap"));
+    std::fs::write(&flowing, three_packets()).unwrap();
+    std::fs::write(&empty, PcapBuilder::little_us().build()).unwrap();
+    let script = tmp(&format!("{name}.sh"));
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\ncase \" $* \" in *' -i dead '*) cat {};; *) cat {};; esac\nexec sleep 30\n",
+            empty.display(),
+            flowing.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    script
+}
+
+#[test]
+fn check_passes_when_every_hop_is_flowing() {
+    let script = fake_tcpdump_dead_on("check-ok");
+    let out = flowmon(&[
+        "check",
+        "--no-sudo",
+        "--tcpdump",
+        path_str(&script),
+        "--for",
+        "1",
+        "-t",
+        "local|eth0|",
+        "-t",
+        "local|eth1|",
+    ]);
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{stdout}");
+    assert!(stdout.contains("OK: all 2 taps flowing"), "{stdout}");
+}
+
+#[test]
+fn check_fails_and_names_the_hop_where_the_flow_stops() {
+    let script = fake_tcpdump_dead_on("check-fail");
+    let out = flowmon(&[
+        "check",
+        "--no-sudo",
+        "--tcpdump",
+        path_str(&script),
+        "--for",
+        "1",
+        "-t",
+        "local|eth0|",
+        "-t",
+        "local|dead|",
+        "-t",
+        "local|eth1|",
+    ]);
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{stdout}");
+    let row = stdout
+        .lines()
+        .rev()
+        .find(|l| l.starts_with("local:dead"))
+        .expect(&stdout);
+    assert!(row.contains("STOPS HERE"), "{row}");
+    assert!(
+        stdout.contains("FAIL: local:dead never (flow stops here)"),
+        "{stdout}"
+    );
+}

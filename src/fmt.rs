@@ -52,3 +52,10 @@ fn si(v: f64, unit: &str) -> String {
         format!("{number} {prefix}{unit}")
     }
 }
+
+/// A loss fraction as shown next to a hop ("−74%"), or `None` when it rounds to
+/// nothing lost (including gains, which are not losses).
+pub fn loss(fraction: f64) -> Option<String> {
+    let percent = (fraction * 100.0).round();
+    (percent >= 1.0).then(|| format!("−{percent}%"))
+}

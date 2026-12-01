@@ -10,6 +10,8 @@ const BUCKETS_PER_SEC: u64 = 10;
 /// Seconds of per-second history kept for the sparkline.
 pub const HISTORY_SECS: usize = 10;
 const RING_LEN: usize = HISTORY_SECS * BUCKETS_PER_SEC as usize;
+/// Span of [`Snapshot::recent_packets`], for comparing taps with each other.
+pub const RECENT_SECS: u64 = 5;
 const DEFAULT_IDLE_AFTER: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,6 +37,10 @@ pub struct Snapshot {
     /// Packets in each of the last `HISTORY_SECS` seconds, oldest first; the last
     /// entry is the current (partial) second.
     pub history: Vec<u64>,
+    /// Packets in the `RECENT_SECS` before the current (unfinished) 100 ms bucket. It
+    /// ends at "now" rather than at a second boundary, so it lines up across taps
+    /// started at different times: what loss between hops is worked out from.
+    pub recent_packets: u64,
     pub total_packets: u64,
     pub total_bytes: u64,
     /// Why the capture failed, when `state` is `Error`.
@@ -115,6 +121,12 @@ impl Meter {
             })
             .collect();
 
+        let recent = RECENT_SECS * BUCKETS_PER_SEC;
+        let recent_packets = match cur.checked_sub(1) {
+            Some(last) => self.sum_ticks(last.saturating_sub(recent - 1), last).0,
+            None => 0,
+        };
+
         let last_seen_ago = self.last_seen.map(|t| now.saturating_duration_since(t));
         let state = match last_seen_ago {
             None => TapState::Never,
@@ -128,6 +140,7 @@ impl Meter {
             bps: (bytes * 8) as f64,
             last_seen_ago,
             history,
+            recent_packets,
             total_packets: self.total_packets,
             total_bytes: self.total_bytes,
             error: None,

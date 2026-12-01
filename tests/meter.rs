@@ -86,3 +86,38 @@ fn totals_count_everything_since_start() {
     assert_eq!(snap.total_packets, 2);
     assert_eq!(snap.total_bytes, 160);
 }
+
+#[test]
+fn recent_counts_the_last_five_seconds_up_to_the_current_tenth() {
+    let t0 = Instant::now();
+    let mut meter = Meter::new(t0);
+    meter.record(t0 + ms(1_000), 100); // more than 5 s before: not counted
+    for i in 0..10 {
+        meter.record(t0 + ms(5_000 + 100 * i), 100); // counted
+    }
+    meter.record(t0 + ms(6_950), 100); // in the current, unfinished tenth: not counted
+
+    let snap = meter.snapshot(t0 + ms(6_990));
+
+    assert_eq!(snap.recent_packets, 10);
+}
+
+#[test]
+fn recent_windows_of_meters_started_at_different_times_line_up() {
+    // Second boundaries differ between taps (each counts from its own start), but the
+    // recent window ends at "now" for both, so the same traffic gives the same count.
+    let t0 = Instant::now();
+    let mut a = Meter::new(t0);
+    let mut b = Meter::new(t0 + ms(550));
+    for i in 0..60 {
+        let t = t0 + ms(1_000 + 100 * i);
+        a.record(t, 100);
+        b.record(t, 100);
+    }
+
+    let now = t0 + ms(7_000);
+    assert_eq!(
+        a.snapshot(now).recent_packets,
+        b.snapshot(now).recent_packets
+    );
+}

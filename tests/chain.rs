@@ -1,0 +1,104 @@
+use flowmon::chain::{self, ChainOptions, Verdict};
+use flowmon::meter::{Snapshot, TapState};
+use std::time::Duration;
+
+fn hop(state: TapState, recent: u64) -> Snapshot {
+    Snapshot {
+        state,
+        pps: recent as f64 / 5.0,
+        bps: 0.0,
+        last_seen_ago: (state != TapState::Never).then(|| Duration::from_millis(100)),
+        history: vec![0; 10],
+        recent_packets: recent,
+        total_packets: recent,
+        total_bytes: 0,
+        error: None,
+    }
+}
+
+use TapState::*;
+
+fn analyze(hops: &[Snapshot]) -> Vec<Verdict> {
+    chain::analyze(hops, &ChainOptions::default())
+}
+
+#[test]
+fn loss_is_the_drop_in_rate_from_the_previous_hop() {
+    let v = analyze(&[hop(Flowing, 1000), hop(Flowing, 1000), hop(Flowing, 260)]);
+
+    assert_eq!(v[0].loss, None, "nothing before the first hop");
+    assert_eq!(v[1].loss, Some(0.0));
+    assert!((v[2].loss.unwrap() - 0.74).abs() < 1e-9, "{:?}", v[2]);
+}
+
+#[test]
+fn a_big_drop_is_degraded_and_a_small_one_is_not() {
+    let v = analyze(&[hop(Flowing, 1000), hop(Flowing, 850), hop(Flowing, 600)]);
+
+    assert!(!v[1].degraded, "15% is under the default 20%");
+    assert!(v[2].degraded, "~29% is over it");
+}
+
+#[test]
+fn the_degraded_threshold_is_configurable() {
+    let opts = ChainOptions {
+        degraded_drop: 0.1,
+        ..ChainOptions::default()
+    };
+    let v = chain::analyze(&[hop(Flowing, 1000), hop(Flowing, 850)], &opts);
+
+    assert!(v[1].degraded);
+}
+
+#[test]
+fn too_few_packets_upstream_give_no_loss_figure() {
+    // 3 vs 1 packets says nothing useful.
+    let v = analyze(&[hop(Flowing, 3), hop(Flowing, 1)]);
+
+    assert_eq!(v[1].loss, None);
+    assert!(!v[1].degraded);
+}
+
+#[test]
+fn more_downstream_than_upstream_is_a_negative_loss_and_never_degraded() {
+    // Different filters, or traffic joining in between.
+    let v = analyze(&[hop(Flowing, 100), hop(Flowing, 150)]);
+
+    assert!(v[1].loss.unwrap() < 0.0);
+    assert!(!v[1].degraded);
+}
+
+#[test]
+fn the_flow_stops_at_the_first_hop_not_flowing_after_flowing_ones() {
+    let v = analyze(&[
+        hop(Flowing, 100),
+        hop(Flowing, 100),
+        hop(Never, 0),
+        hop(Never, 0),
+    ]);
+
+    let stops: Vec<bool> = v.iter().map(|v| v.stops_here).collect();
+    assert_eq!(stops, [false, false, true, false]);
+    assert!(!v[2].degraded, "stopped, not degraded");
+}
+
+#[test]
+fn idle_and_failed_hops_stop_the_flow_too() {
+    let idle = analyze(&[hop(Flowing, 100), hop(Idle, 0)]);
+    let failed = analyze(&[hop(Flowing, 100), hop(Error, 0)]);
+
+    assert!(idle[1].stops_here);
+    assert!(failed[1].stops_here);
+}
+
+#[test]
+fn nothing_is_marked_when_nothing_flows_or_a_gap_is_upstream() {
+    // Nothing at all (e.g. just started): no hop to blame yet.
+    let none = analyze(&[hop(Never, 0), hop(Never, 0)]);
+    assert!(none.iter().all(|v| !v.stops_here));
+
+    // Hop 2 is down but hop 3 sees traffic: only hop 2 is where it stops.
+    let gap = analyze(&[hop(Flowing, 100), hop(Error, 0), hop(Flowing, 100)]);
+    let stops: Vec<bool> = gap.iter().map(|v| v.stops_here).collect();
+    assert_eq!(stops, [false, true, false]);
+}

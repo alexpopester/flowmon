@@ -1,6 +1,7 @@
 //! The chain view: one row per tap, drawn into a ratatui frame. Pure rendering — no
 //! terminal, clock or taps — so it is tested by drawing into a `TestBackend`.
 
+use crate::chain::Verdict;
 use crate::fmt;
 use crate::meter::{Snapshot, TapState};
 use ratatui::Frame;
@@ -15,6 +16,8 @@ pub struct Row<'a> {
     pub iface: &'a str,
     pub filter: &'a str,
     pub status: &'a Snapshot,
+    /// What the chain says about this hop (default in a grid: nothing).
+    pub verdict: Verdict,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -76,7 +79,11 @@ fn body_lines<'a>(rows: &[Row], opts: &ViewOptions) -> Vec<Line<'a>> {
             lines.push(Line::styled("   │", Style::new().fg(Color::DarkGray)));
         }
         let s = r.status;
-        let (dot, color) = state_dot(s.state);
+        let v = r.verdict;
+        let (dot, color) = match v.degraded {
+            true => ('◐', Color::Yellow),
+            false => state_dot(s.state),
+        };
         let row_style = if i == opts.selected {
             Style::new().add_modifier(Modifier::REVERSED)
         } else {
@@ -94,7 +101,8 @@ fn body_lines<'a>(rows: &[Row], opts: &ViewOptions) -> Vec<Line<'a>> {
                     format!("{}  ", sparkline(&s.history)),
                     Style::new().fg(color),
                 ),
-                Span::raw(fmt::last_seen(s.last_seen_ago)),
+                Span::raw(format!("{:<10}", fmt::last_seen(s.last_seen_ago))),
+                note(&v),
             ])
             .style(row_style),
         );
@@ -106,6 +114,20 @@ fn body_lines<'a>(rows: &[Row], opts: &ViewOptions) -> Vec<Line<'a>> {
         }
     }
     lines
+}
+
+/// Loss and "stops here", after the row.
+fn note<'a>(v: &Verdict) -> Span<'a> {
+    let loss = v.loss.and_then(fmt::loss);
+    match (v.stops_here, v.degraded, loss) {
+        (true, _, _) => Span::styled(
+            "  ✖ STOPS HERE",
+            Style::new().fg(Color::Red).add_modifier(Modifier::BOLD),
+        ),
+        (false, true, Some(l)) => Span::styled(format!("  ⚠ {l}"), Style::new().fg(Color::Yellow)),
+        (false, false, Some(l)) => Span::styled(format!("  {l}"), Style::new().fg(Color::DarkGray)),
+        _ => Span::raw(""),
+    }
 }
 
 fn state_dot(state: TapState) -> (char, Color) {

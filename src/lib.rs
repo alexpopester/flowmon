@@ -1,4 +1,5 @@
 pub mod app;
+pub mod chain;
 pub mod fmt;
 pub mod meter;
 pub mod pcap;
