@@ -92,7 +92,7 @@ Commands are built as **argv lists**, never as strings. At each ssh boundary the
 | error | transport/tcpdump failed (last stderr line shown) |
 
 - Rate is measured over a 1s window, with a ~10s sparkline.
-- **Loss (v1)** = rate difference vs the previous hop in a chain, shown as `−74%`. It's an estimate, and it's only meaningful when adjacent filters select the same traffic.
+- **Loss (v1)** = rate difference vs the previous hop in a chain, shown as `−74%`. It's an estimate, and it's only meaningful when adjacent filters select the same traffic. It is also skewed while a hop delivers a backlog in a burst, for example packets queued during ARP resolution or a bufferbloated link. Packets counted in the window then belong to an earlier time upstream, so loss reads low or even negative until the burst leaves the 5 s window. v2 packet matching removes this.
 - **"Stops here"** marks the first hop in a chain that is not flowing while the hops before it are.
 - *Implemented in step 5* (`src/chain.rs`, pure):
   - Loss compares each hop with the one before it, using `recent_packets`: packets in the 5 s before the current 100 ms bucket. Per-second history can't be used for this, because each tap counts seconds from its own start time, so their second boundaries don't line up. A window ending at "now" lines up across taps to within 100 ms.
@@ -200,7 +200,8 @@ Targets: Linux and macOS local binary.
 4. **Real ssh** (`tests/ssh.rs`): each test starts its own unprivileged `sshd` on a random localhost port with throwaway keys and its own ssh config. It covers one hop, three hops via ProxyJump, awkward filters arriving byte-for-byte, and auth failures. Skipped when sshd is missing (e.g. in the nix sandbox).
 5. **Containers** (`tests/container.rs`): stand-in `docker`/`podman`/`nsenter` first on PATH, so the lookup script and its error paths run for real. Under `just test-real` a process in its own network namespace stands in for the container, and real `nsenter` + `tcpdump` must see its traffic while a host tap sees none.
 6. **Reap** (`tests/reap.rs`, its own binary because it kills every flowmon capture of the user): local and over ssh.
-7. **Integration**: `docker compose` chain (sender → relay → receiver), with `tc netem` loss/blackhole on the relay to check "stops here" and loss %.
+7. **Loss on a real path** (`tests/netem.rs`, under `just test-real`): sender → relay → receiver, each in its own network namespace, joined by veth links. The relay forwards, and `tc netem` drops packets on its link to the receiver. flowmon taps the relay and the receiver as containers, through real `nsenter` + `tcpdump`. The tests check that 30% netem loss reads as about 30% (`WARN`), that a clean path reads `OK` with no warning, and that 100% loss, from the start or partway through, fails the check with "stops here" at the receiver. This replaced the planned `docker compose` setup: it needs no images and no daemon, and it runs unprivileged.
+   - The relay has a permanent neighbour entry for the receiver. Without it, netem also drops ARP requests, and the packets queued meanwhile reach the receiver in one burst. For a few seconds the rate-based loss is then badly off (−5% against a true 30%). That is real behaviour, not a test artefact: see "Loss (v1)".
 
 ## Build order (tracer bullets)
 
