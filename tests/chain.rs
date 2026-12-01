@@ -13,6 +13,7 @@ fn hop(state: TapState, recent: u64) -> Snapshot {
         total_packets: recent,
         total_bytes: 0,
         error: None,
+        matched: None,
     }
 }
 
@@ -156,4 +157,27 @@ fn packets_and_lines_are_not_compared_but_the_flow_can_stop_at_either() {
 
     let v = chain::analyze(&[hop(Flowing, 1000), hop(Idle, 0), hop(Never, 0)], &opts);
     assert!(v[1].stops_here, "packets arrive, the app logs nothing");
+}
+
+#[test]
+fn matched_packets_give_exact_loss_and_latency_over_the_rate_estimate() {
+    use flowmon::matching::Match;
+    let mut hops = [hop(Flowing, 1000), hop(Flowing, 950), hop(Flowing, 900)];
+    hops[1].matched = Some(Match {
+        sent: 500,
+        arrived: 350,
+        loss: 0.3,
+        latency: Some(0.003),
+    });
+    // The third hop isn't comparable packet by packet: it keeps the estimate.
+
+    let v = analyze(&hops);
+
+    assert_eq!(v[1].loss, Some(0.3));
+    assert!(v[1].exact);
+    assert_eq!(v[1].latency, Some(0.003));
+    assert!(v[1].degraded, "30% exact loss is over 20%");
+    assert!((v[2].loss.unwrap() - 0.0526).abs() < 1e-3, "{:?}", v[2]);
+    assert!(!v[2].exact);
+    assert_eq!(v[2].latency, None);
 }

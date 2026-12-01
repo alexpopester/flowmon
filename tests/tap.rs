@@ -334,3 +334,36 @@ fn a_recording_that_cannot_be_written_is_a_tap_error() {
         "{error}"
     );
 }
+
+#[test]
+fn keeps_a_trail_of_which_packets_it_saw_and_when() {
+    let (a, b) = (
+        common::udp_frame(1, b"first"),
+        common::udp_frame(2, b"second"),
+    );
+    let pcap = PcapBuilder::little_us()
+        .packet(100, 250_000, &a, a.len() as u32)
+        .packet(100, 500_000, &b, b.len() as u32)
+        .packet(100, 750_000, &[0; 10], 100) // not IP: counted, not in the trail
+        .build();
+    let path = fixture("trail.pcap", &pcap);
+
+    let tap = Tap::start(argv(&["cat", path.to_str().unwrap()]));
+
+    wait_until("3 packets", || tap.status().total_packets == 3);
+    let trail: Vec<_> = tap.trail().entries().collect();
+    use flowmon::ident::{LINKTYPE_ETHERNET, fingerprint};
+    assert_eq!(
+        trail,
+        [
+            (
+                fingerprint(LINKTYPE_ETHERNET, &a).unwrap(),
+                Duration::new(100, 250_000_000)
+            ),
+            (
+                fingerprint(LINKTYPE_ETHERNET, &b).unwrap(),
+                Duration::new(100, 500_000_000)
+            ),
+        ]
+    );
+}

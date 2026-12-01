@@ -157,3 +157,18 @@ pub fn fake_tcpdump_streaming(name: &str) -> PathBuf {
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     script
 }
+
+/// An Ethernet frame carrying an IPv4/UDP datagram with this IP ID and payload.
+#[allow(dead_code)]
+pub fn udp_frame(id: u16, payload: &[u8]) -> Vec<u8> {
+    let mut f = vec![0xaa; 12];
+    f.extend([0x08, 0x00, 0x45, 0]);
+    f.extend(((28 + payload.len()) as u16).to_be_bytes());
+    f.extend(id.to_be_bytes());
+    f.extend([0x40, 0, 64, 17, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2]);
+    f.extend([0x13, 0x88, 0x13, 0x88]);
+    f.extend(((8 + payload.len()) as u16).to_be_bytes());
+    f.extend([0, 0]);
+    f.extend(payload);
+    f
+}

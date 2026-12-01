@@ -258,8 +258,10 @@ const ENTER_CONTAINER: &str = concat!(
 /// one, nor the shell running this very pkill: `[p]` doesn't match its own text.
 const REAP: [&str; 3] = ["pkill", "-f", "^sh -c .*flowmon-ta[p] "];
 
-/// Header-only capture keeps the stream small; enough for IP/TCP/UDP headers.
-const SNAPLEN: &str = "96";
+/// Header-only capture keeps the stream small. Room for the largest usual headers
+/// (cooked v2 20 + IPv6 40 + TCP with timestamps 32) plus the payload bytes a
+/// fingerprint needs (see `ident`).
+const SNAPLEN: &str = "128";
 
 impl TapSpec {
     /// The command to run on this machine: the capture, wrapped by each hop from the

@@ -19,6 +19,7 @@ fn snap(state: TapState, pps: f64, bps: f64) -> Snapshot {
         total_packets: 0,
         total_bytes: 0,
         error: None,
+        matched: None,
     }
 }
 
@@ -196,6 +197,7 @@ fn a_degraded_hop_shows_its_loss_as_a_warning() {
             degraded: true,
             stops_here: false,
             below_expected: false,
+            ..Verdict::default()
         },
         ..row("relay-a", &s)
     };
@@ -203,7 +205,7 @@ fn a_degraded_hop_shows_its_loss_as_a_warning() {
 
     let line = line_with(&screen, "relay-a");
     assert!(line.contains("◐"), "{line}");
-    assert!(line.contains("⚠ −74%"), "{line}");
+    assert!(line.contains("⚠ ≈−74%"), "estimated from rates: {line}");
 }
 
 #[test]

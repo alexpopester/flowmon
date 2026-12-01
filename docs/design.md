@@ -12,7 +12,7 @@ Single local Rust binary. Nothing is installed on remote hosts.
 
 | v1 | v2 |
 |---|---|
-| tcpdump taps over local / ssh / docker / podman / kubectl hops | True packet matching (exact loss + per-hop latency) |
+| tcpdump taps over local / ssh / docker / podman / kubectl hops | ✅ Packet matching (exact loss + per-hop latency) |
 | Rate, states, "stops here", loss estimated from rate difference vs previous hop | Optional remote helper binary for high rates |
 | Ordered chains + free grid, multiple paths as tabs | Regex gauge taps (extract a number from output) |
 | Line taps (any command; one line = one event) | |
@@ -31,7 +31,7 @@ Single local Rust binary. Nothing is installed on remote hosts.
 
 ## Capture strategy
 
-- **pcap taps**: `sudo -n tcpdump -i <if> -Q <dir> -s 96 -U -w - '<filter>'`. The pcap stream is parsed locally, giving exact packet and byte counts.
+- **pcap taps**: `sudo -n tcpdump -i <if> -Q <dir> -s 128 -U -w - '<filter>'`. The pcap stream is parsed locally, giving exact packet and byte counts.
   - Direction defaults to `in`; `direction = "in" | "out" | "both"` per tap. Warn when `-i any` is used, because forwarded traffic gets counted twice.
   - `snaplen` can be set per tap; there is an optional per-tap packet cap and a warning when a tap's stream gets heavy.
 - **Containers (docker/podman)**: a pcap tap does **not** exec into the container. It resolves the container PID on its host and runs `sudo nsenter -t <pid> -n tcpdump ...` there, so the image needs no tcpdump. Line taps use plain `exec`.
@@ -70,7 +70,7 @@ Commands are built as **argv lists**, never as strings. At each ssh boundary the
 
 **Implemented in step 6.** `--record <dir>` writes `<dir>/<tap>.pcap` (`.log` for line taps), with one subdirectory per path when there are several. It refuses existing files (as `--save` does).
 - A pcap recording is **re-encoded from the parsed packets**: one header (little-endian, nanosecond timestamps, the input's link type), then whole records only. A capture that restarts, or dies mid-packet, can't corrupt the file. Verified under `just test-real`, where `tcpdump -r` reads the recording back.
-- It holds headers only (snaplen 96), as the live display does. Write errors are ignored, because the live counts matter more.
+- It holds headers only (snaplen 128), as the live display does. Write errors are ignored, because the live counts matter more.
 
 ## Remote cleanup
 
@@ -102,7 +102,21 @@ Commands are built as **argv lists**, never as strings. At each ssh boundary the
   - `--grid` turns off loss and "stops here" for taps that aren't in path order.
   - `expect_pps` waits for the TOML config.
 - **`check`** (implemented): runs headless for `--for` (default 10 s), prints one final table, then `OK: all N taps flowing`, or `FAIL: relay:eth0 never (flow stops here), …` and exit 1. Never/idle/error fail the check; degraded only prints a `WARN:` line, because loss is an estimate.
-- **Loss (v2)** is opt-in per path (`match = "payload"`, `payload_offset`): a fingerprint hash per packet, matched across hops. This gives exact loss and, with roughly synced clocks, per-hop latency.
+- **Loss (v2)**, *implemented in step 7* (`src/ident.rs`, `src/matching.rs`, both pure). It is always on, with no config; this replaces the earlier plan of opt-in `match = "payload"`.
+  - **Fingerprint**: every IP packet gets a fingerprint built only from what survives the path. Addresses, ports, TTL, checksums and the link header are left out, because NAT, routing and the capture point (`eth0` vs `-i any`) change them. It hashes:
+    - the protocol and IP length;
+    - the IPv4 ID;
+    - TCP sequence, ack and flags;
+    - the first 16 payload bytes.
+    - Framings covered: Ethernet (with VLAN tags), Linux cooked v1/v2, raw IP; IPv4 and IPv6.
+  - **Snaplen**: raised from 96 to 128, so the 16 payload bytes still fit after cooked v2 + IPv6 + TCP with timestamps. A packet whose fingerprint bytes weren't captured gets no fingerprint rather than a different one.
+  - **Trail**: each tap keeps (fingerprint, capture timestamp) for the last 10 s, at most 500k entries.
+  - **Comparison**: once a second, neighbouring taps in a chain are compared.
+    - Upstream packets from a 5 s window are judged; the window ends 2 s before the newest one, so packets in flight aren't counted as lost.
+    - Loss = the share of those packets never seen downstream. A packet more than 2 s late counts as lost, so a long backlog reads high at first and then settles.
+    - Latency = the median capture-time difference, shown as `−30% · 3.0ms`, or just `3.0ms` with no loss. Across hosts it includes their clock difference, so it can even be negative.
+  - **Fallback**: when fewer than half of the downstream packets match anything upstream (encapsulation, payload rewriting, filters that select different traffic), the hops aren't comparable packet by packet. The rate estimate is shown instead, marked `≈−30%`.
+  - **Unaffected by bursts**: a backlog arriving in a burst doesn't skew it, because it counts packets, not rates in a window. Checked on the netem path with ARP queueing: the estimate showed −5% against a true 30%, while matching stays near 30%.
 
 ## Failure behavior
 
@@ -200,7 +214,7 @@ Targets: Linux and macOS local binary.
 4. **Real ssh** (`tests/ssh.rs`): each test starts its own unprivileged `sshd` on a random localhost port with throwaway keys and its own ssh config. It covers one hop, three hops via ProxyJump, awkward filters arriving byte-for-byte, and auth failures. Skipped when sshd is missing (e.g. in the nix sandbox).
 5. **Containers** (`tests/container.rs`): stand-in `docker`/`podman`/`nsenter` first on PATH, so the lookup script and its error paths run for real. Under `just test-real` a process in its own network namespace stands in for the container, and real `nsenter` + `tcpdump` must see its traffic while a host tap sees none.
 6. **Reap** (`tests/reap.rs`, its own binary because it kills every flowmon capture of the user): local and over ssh.
-7. **Loss on a real path** (`tests/netem.rs`, under `just test-real`): sender → relay → receiver, each in its own network namespace, joined by veth links. The relay forwards, and `tc netem` drops packets on its link to the receiver. flowmon taps the relay and the receiver as containers, through real `nsenter` + `tcpdump`. The tests check that 30% netem loss reads as about 30% (`WARN`), that a clean path reads `OK` with no warning, and that 100% loss, from the start or partway through, fails the check with "stops here" at the receiver. This replaced the planned `docker compose` setup: it needs no images and no daemon, and it runs unprivileged.
+7. **Loss on a real path** (`tests/netem.rs`, under `just test-real`): sender → relay → receiver, each in its own network namespace, joined by veth links. The relay forwards, and `tc netem` drops packets on its link to the receiver. flowmon taps the relay and the receiver as containers, through real `nsenter` + `tcpdump`. The tests check that 30% netem loss reads as about 30% (`WARN`), that a clean path reads `OK` with no warning, and that 100% loss, from the start or partway through, fails the check with "stops here" at the receiver. With matching (step 7) the 30% shows as exact, without `≈`, and 20 ms of netem delay reads as about 20 ms of latency. This replaced the planned `docker compose` setup: it needs no images and no daemon, and it runs unprivileged.
    - The relay has a permanent neighbour entry for the receiver. Without it, netem also drops ARP requests, and the packets queued meanwhile reach the receiver in one burst. For a few seconds the rate-based loss is then badly off (−5% against a true 30%). That is real behaviour, not a test artefact: see "Loss (v1)".
 
 ## Build order (tracer bullets)
@@ -211,7 +225,7 @@ Targets: Linux and macOS local binary.
 4. ✅ docker/podman nsenter hop; cleanup wrapper + `reap`
 5. ✅ Loss vs previous hop, degraded state, "stops here", `check` headless mode, `--grid`
 6. ✅ Line taps; kubectl hops (debug + node modes); `--record`
-7. (v2) Packet matching / latency; remote helper; gauge taps
+7. (v2) ✅ Packet matching (exact loss + per-hop latency); remote helper; gauge taps
 
 ## Open items
 

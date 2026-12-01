@@ -60,9 +60,31 @@ pub fn loss(fraction: f64) -> Option<String> {
     (percent >= 1.0).then(|| format!("−{percent}%"))
 }
 
-/// Loss and rate remarks for a hop ("−74%", "below expected rate"), or "".
+/// Seconds between hops: "0.42ms", "250ms", "1.50s"; negative when the hosts' clocks
+/// disagree by more than the latency.
+pub fn latency(secs: f64) -> String {
+    let sign = if secs < 0.0 { "−" } else { "" };
+    match secs.abs() {
+        a if a < 0.001 => format!("{sign}{:.2}ms", a * 1e3),
+        a if a < 0.01 => format!("{sign}{:.1}ms", a * 1e3),
+        a if a < 1.0 => format!("{sign}{:.0}ms", a * 1e3),
+        a => format!("{sign}{a:.2}s"),
+    }
+}
+
+/// Loss, latency and rate remarks for a hop ("−74% · 3.0ms", "≈−74%" when estimated
+/// from rates, "below expected rate"), or "".
 pub fn verdict_note(v: &crate::chain::Verdict) -> String {
-    let mut parts: Vec<String> = v.loss.and_then(loss).into_iter().collect();
+    let lost = v.loss.and_then(loss).map(|l| match v.exact {
+        true => l,
+        false => format!("≈{l}"),
+    });
+    let mut parts: Vec<String> = Vec::new();
+    match (lost, v.latency.map(latency)) {
+        (Some(l), Some(t)) => parts.push(format!("{l} · {t}")),
+        (Some(s), None) | (None, Some(s)) => parts.push(s),
+        (None, None) => {}
+    }
     if v.below_expected {
         parts.push("below expected rate".into());
     }

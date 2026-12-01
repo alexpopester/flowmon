@@ -45,7 +45,7 @@ fn a_local_tap_captures_inbound_headers_with_sudo() {
             "-Q",
             "in",
             "-s",
-            "96",
+            "128",
             "-U",
             "--immediate-mode",
             "-w",
@@ -152,7 +152,7 @@ fn being_root_here_skips_sudo_only_for_local_taps() {
         remote_cmd
             .last()
             .unwrap()
-            .ends_with("flowmon-tap sudo -n tcpdump -i eth0 -Q in -s 96 -U --immediate-mode -w -"),
+            .ends_with("flowmon-tap sudo -n tcpdump -i eth0 -Q in -s 128 -U --immediate-mode -w -"),
         "{remote_cmd:?}"
     );
 }
@@ -244,12 +244,12 @@ fn a_summary_says_where_and_what_without_the_plumbing() {
 
     assert_eq!(
         summary("local|eth0|udp"),
-        "on this machine\nsudo -n tcpdump -i eth0 -Q in -s 96 -U --immediate-mode -w - udp"
+        "on this machine\nsudo -n tcpdump -i eth0 -Q in -s 128 -U --immediate-mode -w - udp"
     );
     assert_eq!(
         summary("ssh:a>ssh:b>docker:ingest|eth0|"),
         "on b (via a), in docker container ingest's network\n\
-         sudo -n nsenter -t <pid of ingest> -n tcpdump -i eth0 -Q in -s 96 -U --immediate-mode -w -"
+         sudo -n nsenter -t <pid of ingest> -n tcpdump -i eth0 -Q in -s 128 -U --immediate-mode -w -"
     );
 }
 

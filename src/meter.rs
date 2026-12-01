@@ -45,6 +45,9 @@ pub struct Snapshot {
     pub total_bytes: u64,
     /// Why the capture failed, when `state` is `Error`.
     pub error: Option<String>,
+    /// The same packets found here and at the tap before this one in its path. Set
+    /// by the path, never the meter.
+    pub matched: Option<crate::matching::Match>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -144,6 +147,7 @@ impl Meter {
             total_packets: self.total_packets,
             total_bytes: self.total_bytes,
             error: None,
+            matched: None,
         }
     }
 

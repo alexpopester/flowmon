@@ -3,6 +3,8 @@
 //! won't fix itself (bad credentials, a sudo prompt, ...). This is where real time
 //! enters; everything below takes time as input.
 
+use crate::ident::fingerprint;
+use crate::matching::Trail;
 use crate::meter::{Meter, Snapshot, TapState};
 use crate::pcap::{PcapError, PcapStream};
 use std::io::{BufRead, BufReader, Read};
@@ -80,6 +82,8 @@ const FATAL: [&str; 5] = [
 
 struct Shared {
     meter: Meter,
+    /// Which packets were seen when, for matching against other taps.
+    trail: Trail,
     error: Option<String>,
     /// When the next restart happens, while waiting for one.
     retry_at: Option<Instant>,
@@ -152,6 +156,7 @@ impl Tap {
         let opts = opts.into();
         let shared = Arc::new(Mutex::new(Shared {
             meter: Meter::new(Instant::now()).idle_after(opts.idle_after),
+            trail: Trail::default(),
             error: None,
             retry_at: None,
             pgid: None,
@@ -178,6 +183,11 @@ impl Tap {
             }
         }
         Tap { shared }
+    }
+
+    /// A copy of the recent packets' fingerprints (empty for line taps).
+    pub fn trail(&self) -> Trail {
+        self.shared.lock().unwrap().trail.clone()
     }
 
     pub fn status(&self) -> Snapshot {
@@ -372,10 +382,14 @@ fn read_packets(
         if let Some(r) = recorder.as_deref_mut() {
             r.write_packets(&packets, stream.link_type().unwrap_or(1));
         }
+        let link_type = stream.link_type().unwrap_or(1);
         let now = Instant::now();
         let mut s = shared.lock().unwrap();
         for p in packets {
             s.meter.record(now, p.orig_len);
+            if let Some(fp) = fingerprint(link_type, &p.data) {
+                s.trail.push(fp, p.ts);
+            }
         }
     }
 }

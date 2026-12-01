@@ -1,6 +1,7 @@
 use flowmon::app::App;
 use flowmon::chain::{self, ChainOptions, Verdict};
 use flowmon::config::{self, Config, Layout, Path, PathTap};
+use flowmon::matching::{self, Match, MatchOptions};
 use flowmon::meter::{Snapshot, TapState};
 use flowmon::spec::{Capture, Kind, TapSpec};
 use flowmon::tap::{Stream, Tap, TapOptions};
@@ -8,6 +9,7 @@ use flowmon::view::{self, Row};
 use flowmon::{fmt, shell};
 use ratatui::crossterm::event::{self, Event, KeyEventKind};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+use std::cell::RefCell;
 use std::io::IsTerminal;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -33,7 +35,7 @@ usage: flowmon [plan|check|reap] [<config.toml> [<path>]] [options] [-t <tap> ..
       --grid             ad hoc taps are not in path order: no loss or \"stops here\"
       --save <file>      also write the ad hoc taps to a new config file
       --record <dir>     also write each tap to <dir>/<tap>.pcap (headers only: snaplen
-                         96) or <tap>.log; one subdirectory per path if several
+                         128) or <tap>.log; one subdirectory per path if several
       --for <secs>       run for this long, print the final table, and exit
       --plain            print a plain table every second instead of the full-screen view
       --no-sudo          run tcpdump directly (cap_net_raw, or logging in as root)
@@ -216,11 +218,40 @@ fn save(file: &str, taps: &[TapSpec]) -> Result<(), String> {
 struct Running {
     path: Path,
     taps: Vec<Tap>,
+    /// Packet matches between neighbouring taps, and when they were worked out.
+    matches: RefCell<(Option<Instant>, Vec<Option<Match>>)>,
 }
 
 impl Running {
     fn statuses(&self) -> Vec<Snapshot> {
-        self.taps.iter().map(Tap::status).collect()
+        let matches = self.matches();
+        self.taps
+            .iter()
+            .zip(matches)
+            .map(|(tap, matched)| Snapshot {
+                matched,
+                ..tap.status()
+            })
+            .collect()
+    }
+
+    /// Per tap, the same packets found there and at the tap before it. Worked out at
+    /// most once a second: at high rates it takes a while.
+    fn matches(&self) -> Vec<Option<Match>> {
+        let mut cache = self.matches.borrow_mut();
+        let (at, matches) = &mut *cache;
+        if at.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+            *at = Some(Instant::now());
+            *matches = vec![None; self.taps.len()];
+            if self.path.layout == Layout::Chain {
+                let trails: Vec<_> = self.taps.iter().map(Tap::trail).collect();
+                for (i, pair) in trails.windows(2).enumerate() {
+                    matches[i + 1] =
+                        matching::compare(&pair[0], &pair[1], &MatchOptions::default());
+                }
+            }
+        }
+        matches.clone()
     }
 
     fn verdicts(&self, statuses: &[Snapshot]) -> Vec<Verdict> {
@@ -299,7 +330,11 @@ fn main() -> ExitCode {
                     )
                 })
                 .collect();
-            Running { path, taps }
+            Running {
+                path,
+                taps,
+                matches: RefCell::default(),
+            }
         })
         .collect();
 

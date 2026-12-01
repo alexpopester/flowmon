@@ -185,7 +185,7 @@ fn plan_prints_each_taps_final_command_without_starting_anything() {
     let script = path_str(&fake.script);
     let expected = format!(
         "# vm-07:eth0: on vm-07 (via jump01)\n\
-         #   sudo -n {script} -i eth0 -Q in -s 96 -U --immediate-mode -w - 'udp port 5000'\n\
+         #   sudo -n {script} -i eth0 -Q in -s 128 -U --immediate-mode -w - 'udp port 5000'\n\
          {}\n",
         flowmon::shell::join(command.iter().map(String::as_str))
     );
@@ -579,6 +579,69 @@ fn reap_skips_kubectl_taps_and_plan_shows_the_debug_image() {
     );
     assert!(
         stdout.contains("--image=registry.local/netshoot:1"),
+        "{stdout}"
+    );
+}
+
+/// Two hops replaying the same 9 s of datagrams (10 ms apart): `-i b` sees 70% of
+/// what `-i a` sees, each 3 ms later.
+fn fake_tcpdump_lossy_pair(name: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let (mut a, mut b) = (PcapBuilder::little_us(), PcapBuilder::little_us());
+    for i in 0..900u32 {
+        let frame = udp_frame(i as u16, &i.to_be_bytes());
+        let t = 100_000_000 + 10_000 * i; // µs
+        a = a.packet(t / 1_000_000, t % 1_000_000, &frame, frame.len() as u32);
+        if i % 10 >= 3 {
+            let t = t + 3_000;
+            b = b.packet(t / 1_000_000, t % 1_000_000, &frame, frame.len() as u32);
+        }
+    }
+    let (a_path, b_path) = (
+        tmp(&format!("{name}-a.pcap")),
+        tmp(&format!("{name}-b.pcap")),
+    );
+    std::fs::write(&a_path, a.build()).unwrap();
+    std::fs::write(&b_path, b.build()).unwrap();
+    let script = tmp(&format!("{name}.sh"));
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\ncase \" $* \" in *' -i b '*) cat {};; *) cat {};; esac\nexec sleep 30\n",
+            b_path.display(),
+            a_path.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    script
+}
+
+#[test]
+fn loss_between_hops_is_exact_when_the_same_packets_are_found_at_both() {
+    let script = fake_tcpdump_lossy_pair("matched");
+    let out = flowmon(&[
+        "check",
+        "--no-sudo",
+        "--tcpdump",
+        path_str(&script),
+        "--for",
+        "1",
+        "-t",
+        "local|a|",
+        "-t",
+        "local|b|",
+    ]);
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let row = stdout
+        .lines()
+        .rev()
+        .find(|l| l.starts_with("local:b"))
+        .expect(&stdout);
+    assert!(row.contains("−30% · 3.0ms"), "{stdout}");
+    assert!(
+        stdout.contains("WARN: local:b degraded (−30% · 3.0ms)"),
         "{stdout}"
     );
 }

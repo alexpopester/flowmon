@@ -24,3 +24,26 @@ fn last_seen_reads_as_time_ago() {
     );
     assert_eq!(fmt::last_seen(Some(Duration::from_secs(125))), "2m05s ago");
 }
+
+#[test]
+fn exact_loss_comes_with_latency_and_an_estimate_says_so() {
+    use flowmon::chain::Verdict;
+    let exact = |loss, latency| Verdict {
+        loss: Some(loss),
+        exact: true,
+        latency: Some(latency),
+        ..Verdict::default()
+    };
+    let estimate = Verdict {
+        loss: Some(0.3),
+        ..Verdict::default()
+    };
+
+    assert_eq!(fmt::verdict_note(&exact(0.3, 0.003)), "−30% · 3.0ms");
+    assert_eq!(fmt::verdict_note(&exact(0.0, 0.00042)), "0.42ms");
+    assert_eq!(fmt::verdict_note(&exact(0.0, 0.25)), "250ms");
+    assert_eq!(fmt::verdict_note(&exact(0.0, 1.5)), "1.50s");
+    // Different hosts' clocks: shown as measured.
+    assert_eq!(fmt::verdict_note(&exact(0.0, -0.002)), "−2.0ms");
+    assert_eq!(fmt::verdict_note(&estimate), "≈−30%");
+}

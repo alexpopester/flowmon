@@ -2,6 +2,8 @@ pub mod app;
 pub mod chain;
 pub mod config;
 pub mod fmt;
+pub mod ident;
+pub mod matching;
 pub mod meter;
 pub mod pcap;
 pub mod shell;

@@ -41,8 +41,8 @@ struct Chain {
 }
 
 impl Chain {
-    /// `loss` is netem's, on the relay's link to the receiver ("30%").
-    fn new(net: u8, loss: &str) -> Chain {
+    /// `netem` is what netem does on the relay's link to the receiver ("loss 30%").
+    fn new(net: u8, netem: &str) -> Chain {
         let holder = || {
             Command::new("unshare")
                 .args(["-n", "sleep", "infinity"])
@@ -67,7 +67,7 @@ impl Chain {
                  ip addr add 10.{net}.1.2/24 dev r0 && ip link set r0 up
                  ip addr add 10.{net}.2.1/24 dev s1 && ip link set s1 up
                  echo 1 > /proc/sys/net/ipv4/ip_forward
-                 tc qdisc add dev s1 root netem loss {loss}
+                 tc qdisc add dev s1 root netem {netem}
                  # A fixed neighbour: ARP through netem would lose requests too, and
                  # the packets queued meanwhile reach the receiver in a burst, which
                  # skews any rate-based loss for a few seconds.
@@ -161,12 +161,16 @@ fn reports_the_loss_netem_injects_between_relay_and_receiver() {
         eprintln!("skipped: needs FLOWMON_REAL_TCPDUMP=1 and root (see `just test-real`)");
         return;
     }
-    let chain = Chain::new(30, "30%");
+    let chain = Chain::new(30, "loss 30%");
 
     let out = chain.check(7);
 
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "{stdout}");
+    assert!(
+        !stdout.contains('≈'),
+        "loss counted packet by packet: {stdout}"
+    );
     let loss = reported_loss(&stdout).expect(&stdout);
     // ~1000 packets in the window: 30% ± a few points of chance.
     assert!((20..=40).contains(&loss), "{loss}%: {stdout}");
@@ -178,7 +182,7 @@ fn a_clean_chain_passes_without_warnings() {
         eprintln!("skipped: needs FLOWMON_REAL_TCPDUMP=1 and root (see `just test-real`)");
         return;
     }
-    let chain = Chain::new(31, "0%");
+    let chain = Chain::new(31, "loss 0%");
 
     let out = chain.check(4);
 
@@ -194,7 +198,7 @@ fn a_link_that_drops_everything_is_where_the_flow_stops() {
         eprintln!("skipped: needs FLOWMON_REAL_TCPDUMP=1 and root (see `just test-real`)");
         return;
     }
-    let chain = Chain::new(32, "100%");
+    let chain = Chain::new(32, "loss 100%");
 
     let out = chain.check(4);
 
@@ -215,7 +219,7 @@ fn a_link_that_dies_mid_run_stops_the_flow_there() {
         eprintln!("skipped: needs FLOWMON_REAL_TCPDUMP=1 and root (see `just test-real`)");
         return;
     }
-    let chain = Chain::new(33, "0%");
+    let chain = Chain::new(33, "loss 0%");
     let relay = chain.relay.id();
     let cut = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(3));
@@ -235,4 +239,31 @@ fn a_link_that_dies_mid_run_stops_the_flow_there() {
     assert!(dest.contains("STOPS HERE"), "{stdout}");
     // It did flow: stopped, not "never".
     assert!(!dest.contains("never"), "{stdout}");
+}
+
+#[test]
+fn a_slow_link_shows_its_delay_as_latency_between_the_hops() {
+    if !enabled() {
+        eprintln!("skipped: needs FLOWMON_REAL_TCPDUMP=1 and root (see `just test-real`)");
+        return;
+    }
+    let chain = Chain::new(34, "delay 20ms");
+
+    let out = chain.check(5);
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{stdout}");
+    assert!(!stdout.contains("WARN"), "{stdout}");
+    let dest = stdout
+        .lines()
+        .rev()
+        .find(|l| l.starts_with("dest:d0"))
+        .expect(&stdout);
+    let ms: f64 = dest
+        .rsplit(' ')
+        .next()
+        .and_then(|t| t.strip_suffix("ms"))
+        .and_then(|t| t.parse().ok())
+        .expect(&stdout);
+    assert!((19.0..25.0).contains(&ms), "{ms}ms: {stdout}");
 }
