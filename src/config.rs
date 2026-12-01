@@ -14,7 +14,7 @@
 //! ]
 //! ```
 
-use crate::spec::{Hop, Kind, TapSpec};
+use crate::spec::{Gauge, Hop, Kind, TapSpec};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -49,6 +49,9 @@ pub struct PathTap {
     pub spec: TapSpec,
     /// Degraded when flowing below this rate.
     pub expect_pps: Option<f64>,
+    /// Gauge taps: degraded when the value is below `min` or above `max`.
+    pub min: Option<f64>,
+    pub max: Option<f64>,
 }
 
 pub const DEFAULT_IDLE_AFTER: Duration = Duration::from_secs(2);
@@ -113,6 +116,10 @@ struct RawTap {
     expect_pps: Option<f64>,
     kind: Option<String>,
     cmd: Option<Command>,
+    pattern: Option<String>,
+    every: Option<String>,
+    min: Option<f64>,
+    max: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -174,15 +181,21 @@ fn resolve_path(
 }
 
 fn resolve_tap(raw: &RawTap, locations: &BTreeMap<String, OneOrMany>) -> Result<PathTap, String> {
-    let line = match raw.kind.as_deref() {
-        None | Some("pcap") => false,
-        Some("line") => true,
-        Some(other) => {
-            return Err(format!(
-                "unknown kind {other:?} (expected \"pcap\" or \"line\")"
-            ));
-        }
-    };
+    let kind = raw.kind.as_deref().unwrap_or("pcap");
+    if !["pcap", "line", "gauge"].contains(&kind) {
+        return Err(format!(
+            "unknown kind {kind:?} (expected \"pcap\", \"line\" or \"gauge\")"
+        ));
+    }
+    let gauge_only = [
+        ("pattern", raw.pattern.is_some()),
+        ("every", raw.every.is_some()),
+        ("min", raw.min.is_some()),
+        ("max", raw.max.is_some()),
+    ];
+    if let Some((setting, _)) = gauge_only.iter().find(|(_, set)| *set && kind != "gauge") {
+        return Err(format!("{setting} is for gauge taps: add kind = \"gauge\""));
+    }
     let local = OneOrMany::One("local".into());
     let mut via = Vec::new();
     for item in raw.via.as_ref().unwrap_or(&local).items() {
@@ -201,18 +214,9 @@ fn resolve_tap(raw: &RawTap, locations: &BTreeMap<String, OneOrMany>) -> Result<
             ),
         }
     }
-    let spec = if line {
-        if raw.iface.is_some() || raw.filter.is_some() {
-            return Err("a line tap takes cmd, not iface or filter".into());
-        }
-        let cmd = match raw.cmd.as_ref().ok_or("a line tap needs cmd")? {
-            Command::Shell(s) => ["sh", "-c", s].map(String::from).into(),
-            Command::Argv(argv) => argv.clone(),
-        };
-        TapSpec::new_line(via, cmd, raw.name.clone())
-    } else {
+    let spec = if kind == "pcap" {
         if raw.cmd.is_some() {
-            return Err("cmd is for line taps: add kind = \"line\"".into());
+            return Err("cmd is for line or gauge taps: add kind = \"line\" or \"gauge\"".into());
         }
         let iface = raw.iface.clone().ok_or("missing iface")?;
         TapSpec::new(
@@ -221,11 +225,34 @@ fn resolve_tap(raw: &RawTap, locations: &BTreeMap<String, OneOrMany>) -> Result<
             raw.filter.clone().unwrap_or_default(),
             raw.name.clone(),
         )
+    } else {
+        if raw.iface.is_some() || raw.filter.is_some() {
+            return Err(format!("a {kind} tap takes cmd, not iface or filter"));
+        }
+        let cmd = match raw.cmd.as_ref().ok_or(format!("a {kind} tap needs cmd"))? {
+            Command::Shell(s) => ["sh", "-c", s].map(String::from).into(),
+            Command::Argv(argv) => argv.clone(),
+        };
+        if kind == "line" {
+            TapSpec::new_line(via, cmd, raw.name.clone())
+        } else {
+            let mut gauge = Gauge::default();
+            if let Some(p) = &raw.pattern {
+                gauge.pattern = p.parse().map_err(|e: crate::gauge::PatternError| e.0)?;
+            }
+            if let Some(s) = &raw.every {
+                gauge.every = parse_duration(s)
+                    .ok_or_else(|| format!("every: not a duration: {s:?} (e.g. \"5s\", \"1m\")"))?;
+            }
+            TapSpec::new_gauge(via, cmd, gauge, raw.name.clone())
+        }
     }
     .map_err(|e| e.to_string())?;
     Ok(PathTap {
         spec,
         expect_pps: raw.expect_pps,
+        min: raw.min,
+        max: raw.max,
     })
 }
 
@@ -263,6 +290,18 @@ pub fn to_toml(path: &str, taps: &[TapSpec]) -> String {
             Kind::Line(cmd) => {
                 let cmd: Vec<String> = cmd.iter().map(|a| toml_string(a)).collect();
                 format!("kind = \"line\", cmd = [{}]", cmd.join(", "))
+            }
+            Kind::Gauge(cmd, gauge) => {
+                let cmd: Vec<String> = cmd.iter().map(|a| toml_string(a)).collect();
+                let every = match gauge.every.subsec_nanos() {
+                    0 => format!("{}s", gauge.every.as_secs()),
+                    _ => format!("{}ms", gauge.every.as_millis()),
+                };
+                format!(
+                    "kind = \"gauge\", cmd = [{}], pattern = {}, every = \"{every}\"",
+                    cmd.join(", "),
+                    toml_string(&gauge.pattern.to_string())
+                )
             }
         };
         out += &format!(

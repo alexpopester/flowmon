@@ -20,6 +20,8 @@ pub struct Row<'a> {
     pub verdict: Verdict,
     /// Counts lines, not packets.
     pub lines: bool,
+    /// Reads a value: shown instead of the rate.
+    pub gauge: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -117,17 +119,22 @@ fn body_lines<'a>(rows: &[Row], opts: &ViewOptions) -> Vec<Line<'a>> {
                 Span::raw(format!("{:w_name$}  ", r.name)),
                 Span::raw(format!("{:w_iface$}  ", r.iface)),
                 Span::raw(format!("{:w_filter$}  ", truncate(r.filter, w_filter))),
+                Span::raw(format!("{:>9}  ", rate_or_value(r))),
                 Span::raw(format!(
-                    "{:>9}  ",
-                    format!(
-                        "{} {}",
-                        fmt::count(s.pps),
-                        if r.lines { "l/s" } else { "pps" }
-                    )
+                    "{:>10}  ",
+                    match r.gauge {
+                        true => String::new(),
+                        false => fmt::rate(s.bps, opts.bytes),
+                    }
                 )),
-                Span::raw(format!("{:>10}  ", fmt::rate(s.bps, opts.bytes))),
                 Span::styled(
-                    format!("{}  ", sparkline(&s.history)),
+                    format!(
+                        "{}  ",
+                        match r.gauge {
+                            true => value_sparkline(&s.values),
+                            false => sparkline(&s.history),
+                        }
+                    ),
                     Style::new().fg(color),
                 ),
                 Span::raw(format!("{:<10}", fmt::last_seen(s.last_seen_ago))),
@@ -181,6 +188,35 @@ fn sparkline(history: &[u64]) -> String {
             } else {
                 SPARKS[((v * (SPARKS.len() as u64 - 1)) / max) as usize]
             }
+        })
+        .collect()
+}
+
+/// Events per second, or a gauge's latest value.
+fn rate_or_value(r: &Row) -> String {
+    match (r.gauge, r.status.value) {
+        (true, Some(v)) => fmt::value(v),
+        (true, None) => "-".into(),
+        (false, _) => format!(
+            "{} {}",
+            fmt::count(r.status.pps),
+            if r.lines { "l/s" } else { "pps" }
+        ),
+    }
+}
+
+/// Readings scaled from the lowest to the highest shown; a gap where a second had none.
+fn value_sparkline(values: &[Option<f64>]) -> String {
+    let present = values.iter().flatten().copied();
+    let lo = present.clone().fold(f64::INFINITY, f64::min);
+    let hi = present.fold(f64::NEG_INFINITY, f64::max);
+    let top = (SPARKS.len() - 1) as f64;
+    values
+        .iter()
+        .map(|v| match v {
+            None => ' ',
+            Some(_) if hi <= lo => SPARKS[SPARKS.len() / 2],
+            Some(v) => SPARKS[((v - lo) / (hi - lo) * top) as usize],
         })
         .collect()
 }

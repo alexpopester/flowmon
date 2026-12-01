@@ -14,7 +14,7 @@ Single local Rust binary. Nothing is installed on remote hosts.
 |---|---|
 | tcpdump taps over local / ssh / docker / podman / kubectl hops | ✅ Packet matching (exact loss + per-hop latency) |
 | Rate, states, "stops here", loss estimated from rate difference vs previous hop | Optional remote helper binary for high rates |
-| Ordered chains + free grid, multiple paths as tabs | Regex gauge taps (extract a number from output) |
+| Ordered chains + free grid, multiple paths as tabs | ✅ Gauge taps (extract a number from output) |
 | Line taps (any command; one line = one event) | |
 | `plan`, `check`, `reap`, `--record` | |
 
@@ -65,6 +65,18 @@ Commands are built as **argv lists**, never as strings. At each ssh boundary the
 - Runs inside the same cleanup wrapper (so `reap` and stop-on-disconnect apply), **without sudo**: put it in the command if needed. In a container it uses plain `<runtime> exec <ctr> …`.
 - Named `<place>:<program>`, e.g. `web:tail` (for `sh -c` it uses the script's first word). Shown as `l/s` with the command in the filter column.
 - In a chain, loss is only computed between neighbours of the same kind. "Stops here" crosses kinds: "packets reach the VM, the app logs nothing" is the case it's for.
+
+## Gauge taps
+
+**Implemented in step 7.** `kind = "gauge"` with `cmd` (as for line taps), plus optional `pattern`, `every`, `min` and `max`. On the CLI it's `-g '<hops>|<command>'`.
+- Each line the command prints gives one reading. Lines without a number are skipped, but still recorded.
+  - With no `pattern`, the reading is the first number on the line. A dash inside a word, as in `eth-1`, isn't read as a minus sign.
+  - `pattern = "lag: {}"` names the text around the number, with `{}` where the number is: `"{} connections"`, `"p99={}ms"`.
+  - This replaces the regex planned in the scope table, so there's no regex dependency.
+- **Running:** a command that keeps printing (`vmstat 1`) streams readings. One that prints and exits is re-run every `every` (default `5s`) instead of using the restart backoff. Its idle threshold is `idle_after + every`, so it doesn't look idle between runs. Over ssh, each run is a new connection: an ssh `ControlMaster` makes that cheap.
+- **Display:** the latest value goes in the rate column, and the sparkline shows the last value of each second, scaled from the lowest to the highest shown. Outside `min`/`max` it's degraded (`⚠ above max 500`), which `check` reports as a `WARN`.
+- **Not a hop:** gauges are observations. They have no loss, are never "stops here", and the hops either side of one are compared with each other, including for packet matching. A gauge that stops reporting still fails `check`, like any tap.
+- Runs like a line tap: inside the cleanup wrapper, without sudo, through `<runtime> exec` / `kubectl exec` in containers. Named `<place>:<program>`, and `--record` writes its lines to `<tap>.log`.
 
 ## Recording
 
@@ -160,6 +172,8 @@ flowmon plan path.toml                      # print final commands per tap
 flowmon check path.toml --for 10s           # headless; exit 1 if any hop is never/idle
 flowmon reap [path.toml | -t ...]           # kill leftover remote captures
 flowmon ... --record dir/                   # also write dir/<tap>.pcap
+flowmon -l 'ssh:vm|journalctl -f'              # line tap: lines per second
+flowmon -g 'ssh:vm|ss -tn | wc -l'             # gauge tap: the number it prints
 ```
 
 In ad hoc tap syntax, `>` separates hops and `|` separates location / interface / filter.
@@ -171,7 +185,7 @@ In ad hoc tap syntax, `>` separates hops and `|` separates location / interface 
 - `via` is a hop, a location alias, or a list mixing both (e.g. `["ingest-vm", "docker:web"]`); it defaults to `local`.
 - `name` defaults to the CLI-style `<place>:<iface>`.
 - `idle_after` takes `500ms` / `2s` / `1.5s` / `1m` / `1h`. `degraded_drop` defaults to 0.2. `expect_pps` makes a flowing tap degraded below that rate (`⚠ below expected rate`); it applies in grids too.
-- **Strict:** unknown keys are errors with line and column (`unknown field \`layuot\``). Other mistakes name the path and tap (`path p: tap 1: unknown location or hop "ingst"`). `kind = "line"` says line taps aren't supported yet.
+- **Strict:** unknown keys are errors with line and column (`unknown field \`layuot\``). Other mistakes name the path and tap (`path p: tap 1: unknown location or hop "ingst"`).
 - CLI: `flowmon [plan|check|reap] <file> [<path>]`. `-t` taps become one more path, "ad hoc", and `--grid` applies to it. `--save <file>` writes the ad hoc taps to a new file and never overwrites; a test checks that `plan` of the saved file matches `plan` of the original taps exactly.
 - Several paths: all captures run at once. The TUI shows numbered tabs (Tab / Shift-Tab / 1–9, each tab keeps its own selection, and pausing carries over to the new tab). The plain table prints `== <path> ==` sections, and `check` prefixes names with `path/`.
 - Dependencies: `serde` (derive; already in the tree through ratatui) and `toml` (parse + serde only), which add toml_parser, winnow, serde_spanned and toml_datetime.
@@ -225,7 +239,7 @@ Targets: Linux and macOS local binary.
 4. ✅ docker/podman nsenter hop; cleanup wrapper + `reap`
 5. ✅ Loss vs previous hop, degraded state, "stops here", `check` headless mode, `--grid`
 6. ✅ Line taps; kubectl hops (debug + node modes); `--record`
-7. (v2) ✅ Packet matching (exact loss + per-hop latency); remote helper; gauge taps
+7. (v2) ✅ Packet matching (exact loss + per-hop latency); ✅ gauge taps; remote helper
 
 ## Open items
 

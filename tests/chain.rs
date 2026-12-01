@@ -14,6 +14,8 @@ fn hop(state: TapState, recent: u64) -> Snapshot {
         total_bytes: 0,
         error: None,
         matched: None,
+        value: None,
+        values: vec![None; 10],
     }
 }
 
@@ -180,4 +182,71 @@ fn matched_packets_give_exact_loss_and_latency_over_the_rate_estimate() {
     assert!((v[2].loss.unwrap() - 0.0526).abs() < 1e-3, "{:?}", v[2]);
     assert!(!v[2].exact);
     assert_eq!(v[2].latency, None);
+}
+
+fn gauge(state: TapState, value: Option<f64>) -> Snapshot {
+    Snapshot {
+        value,
+        ..hop(state, 50)
+    }
+}
+
+fn with_gauges(hops: &[Snapshot], gauges: Vec<Option<Bounds>>) -> Vec<Verdict> {
+    chain::analyze(
+        hops,
+        &ChainOptions {
+            gauges,
+            ..ChainOptions::default()
+        },
+    )
+}
+
+use flowmon::chain::{Bounds, OutOfRange};
+
+#[test]
+fn a_gauge_is_not_a_hop_loss_skips_over_it() {
+    let hops = [
+        hop(Flowing, 1000),
+        gauge(Flowing, Some(7.0)),
+        hop(Flowing, 700),
+    ];
+
+    let v = with_gauges(&hops, vec![None, Some(Bounds::default())]);
+
+    assert_eq!(v[1].loss, None);
+    assert!((v[2].loss.unwrap() - 0.3).abs() < 1e-9, "{:?}", v[2]);
+}
+
+#[test]
+fn a_silent_gauge_is_not_where_the_flow_stops() {
+    let hops = [hop(Flowing, 1000), gauge(Idle, Some(7.0)), hop(Never, 0)];
+
+    let v = with_gauges(&hops, vec![None, Some(Bounds::default())]);
+
+    assert!(!v[1].stops_here);
+    assert!(v[2].stops_here, "the hop after it still is");
+}
+
+#[test]
+fn a_gauge_outside_its_bounds_is_degraded() {
+    let bounds = Bounds {
+        min: Some(1.0),
+        max: Some(500.0),
+    };
+    let hops = [
+        gauge(Flowing, Some(600.0)),
+        gauge(Flowing, Some(0.5)),
+        gauge(Flowing, Some(42.0)),
+        gauge(Never, None),
+    ];
+
+    let v = with_gauges(&hops, vec![Some(bounds); 4]);
+
+    assert_eq!(v[0].out_of_range, Some(OutOfRange::Above(500.0)));
+    assert!(v[0].degraded);
+    assert_eq!(v[1].out_of_range, Some(OutOfRange::Below(1.0)));
+    assert!(v[1].degraded);
+    assert_eq!(v[2].out_of_range, None);
+    assert!(!v[2].degraded);
+    assert_eq!(v[3].out_of_range, None, "no reading, nothing to judge");
 }

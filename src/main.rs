@@ -1,5 +1,5 @@
 use flowmon::app::App;
-use flowmon::chain::{self, ChainOptions, Verdict};
+use flowmon::chain::{self, Bounds, ChainOptions, Verdict};
 use flowmon::config::{self, Config, Layout, Path, PathTap};
 use flowmon::matching::{self, Match, MatchOptions};
 use flowmon::meter::{Snapshot, TapState};
@@ -30,6 +30,9 @@ usage: flowmon [plan|check|reap] [<config.toml> [<path>]] [options] [-t <tap> ..
   -l, --line <spec>      an ad hoc line tap: <hops>|<command>, counting the lines the
                          command prints (run by sh -c where the tap lives), e.g.
                          'ssh:vm-07>docker:ingest|tail -F /var/log/ingest.log'
+  -g, --gauge <spec>     an ad hoc gauge tap: <hops>|<command>, showing the first number
+                         on each line it prints; re-run every 5 s if it exits, e.g.
+                         'ssh:vm-07|ss -tn state established | wc -l'
                          Ad hoc taps are a path in order: loss is shown against the tap
                          before.
       --grid             ad hoc taps are not in path order: no loss or \"stops here\"
@@ -106,6 +109,12 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                 parsed
                     .taps
                     .push(TapSpec::parse_line(&spec).map_err(|e| format!("{e}"))?);
+            }
+            "-g" | "--gauge" => {
+                let spec = value(&arg)?;
+                parsed
+                    .taps
+                    .push(TapSpec::parse_gauge(&spec).map_err(|e| format!("{e}"))?);
             }
             "-t" | "--tap" => {
                 let spec = value(&arg)?;
@@ -185,6 +194,8 @@ fn load_paths(args: &Args) -> Result<Vec<Path>, String> {
                 .map(|spec| PathTap {
                     spec: spec.clone(),
                     expect_pps: None,
+                    min: None,
+                    max: None,
                 })
                 .collect(),
         });
@@ -245,9 +256,17 @@ impl Running {
             *matches = vec![None; self.taps.len()];
             if self.path.layout == Layout::Chain {
                 let trails: Vec<_> = self.taps.iter().map(Tap::trail).collect();
-                for (i, pair) in trails.windows(2).enumerate() {
-                    matches[i + 1] =
-                        matching::compare(&pair[0], &pair[1], &MatchOptions::default());
+                // Gauges aren't hops: each hop is matched with the last hop before it.
+                let mut previous: Option<usize> = None;
+                for (i, tap) in self.path.taps.iter().enumerate() {
+                    if is_gauge(&tap.spec) {
+                        continue;
+                    }
+                    if let Some(p) = previous {
+                        matches[i] =
+                            matching::compare(&trails[p], &trails[i], &MatchOptions::default());
+                    }
+                    previous = Some(i);
                 }
             }
         }
@@ -260,6 +279,17 @@ impl Running {
             grid: self.path.layout == Layout::Grid,
             expect_pps: self.path.taps.iter().map(|t| t.expect_pps).collect(),
             line_taps: self.path.taps.iter().map(|t| is_line(&t.spec)).collect(),
+            gauges: self
+                .path
+                .taps
+                .iter()
+                .map(|t| {
+                    is_gauge(&t.spec).then_some(Bounds {
+                        min: t.min,
+                        max: t.max,
+                    })
+                })
+                .collect(),
             ..ChainOptions::default()
         };
         chain::analyze(statuses, &opts)
@@ -316,14 +346,22 @@ fn main() -> ExitCode {
                 .iter()
                 .enumerate()
                 .map(|(i, t)| {
-                    let stream = match is_line(&t.spec) {
-                        true => Stream::Lines,
-                        false => Stream::Pcap,
+                    let (stream, rerun, idle_after) = match &t.spec.kind {
+                        Kind::Pcap => (Stream::Pcap, None, opts.idle_after),
+                        Kind::Line(_) => (Stream::Lines, None, opts.idle_after),
+                        // A command that prints once and exits is quiet between runs.
+                        Kind::Gauge(_, g) => (
+                            Stream::Gauge(g.pattern.clone()),
+                            Some(g.every),
+                            opts.idle_after + g.every,
+                        ),
                     };
                     Tap::start_with(
                         t.spec.command(&args.capture),
                         TapOptions {
                             stream,
+                            rerun,
+                            idle_after,
                             record: records.get_mut(i).map(std::mem::take),
                             ..opts.clone()
                         },
@@ -390,7 +428,11 @@ fn record_files(dir: &str, paths: &[Path]) -> Result<Vec<Vec<std::path::PathBuf>
         std::fs::create_dir_all(&base).map_err(|e| format!("{}: {e}", base.display()))?;
         let mut files: Vec<std::path::PathBuf> = Vec::new();
         for tap in &path.taps {
-            let ext = if is_line(&tap.spec) { "log" } else { "pcap" };
+            let ext = if tap.spec.kind.cmd().is_some() {
+                "log"
+            } else {
+                "pcap"
+            };
             let stem = safe(&tap.spec.name);
             let mut file = base.join(format!("{stem}.{ext}"));
             let mut n = 2;
@@ -413,6 +455,10 @@ fn record_files(dir: &str, paths: &[Path]) -> Result<Vec<Vec<std::path::PathBuf>
 
 fn is_line(spec: &TapSpec) -> bool {
     matches!(spec.kind, Kind::Line(_))
+}
+
+fn is_gauge(spec: &TapSpec) -> bool {
+    matches!(spec.kind, Kind::Gauge(..))
 }
 
 fn all_taps(paths: &[Path]) -> impl Iterator<Item = &TapSpec> {
@@ -543,14 +589,16 @@ fn run_tui(running: &[Running], stop: &AtomicBool) -> bool {
             .zip(&whats)
             .map(|(((tap, status), verdict), what)| Row {
                 name: &tap.spec.name,
-                iface: match is_line(&tap.spec) {
-                    true => "line",
-                    false => &tap.spec.iface,
+                iface: match &tap.spec.kind {
+                    Kind::Line(_) => "line",
+                    Kind::Gauge(..) => "gauge",
+                    Kind::Pcap => &tap.spec.iface,
                 },
                 filter: what,
                 status,
                 verdict,
                 lines: is_line(&tap.spec),
+                gauge: is_gauge(&tap.spec),
             })
             .collect();
         let mut opts = app.view_options();
@@ -633,8 +681,15 @@ fn print_table(r: &Running, statuses: &[Snapshot]) {
             "{:width$}  {:8}  {:>9}  {:>11}  {:>9}  {:>10}  {note}",
             tap.spec.name,
             state,
-            fmt::count(s.pps),
-            fmt::rate(s.bps, false),
+            match (is_gauge(&tap.spec), s.value) {
+                (true, Some(v)) => fmt::value(v),
+                (true, None) => "-".into(),
+                (false, _) => fmt::count(s.pps),
+            },
+            match is_gauge(&tap.spec) {
+                true => String::new(),
+                false => fmt::rate(s.bps, false),
+            },
             fmt::last_seen(s.last_seen_ago),
             s.total_packets
         );

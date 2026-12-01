@@ -88,5 +88,25 @@ pub fn verdict_note(v: &crate::chain::Verdict) -> String {
     if v.below_expected {
         parts.push("below expected rate".into());
     }
+    match v.out_of_range {
+        Some(crate::chain::OutOfRange::Above(max)) => {
+            parts.push(format!("above max {}", value(max)))
+        }
+        Some(crate::chain::OutOfRange::Below(min)) => {
+            parts.push(format!("below min {}", value(min)))
+        }
+        None => {}
+    }
     parts.join(", ")
+}
+
+/// A gauge reading: "42", "0.42", "17.5", "1.2k".
+pub fn value(v: f64) -> String {
+    if v.abs() >= 1000.0 {
+        let sign = if v < 0.0 { "-" } else { "" };
+        return format!("{sign}{}", count(v.abs()));
+    }
+    let s = format!("{v:.2}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    if s == "-0" { "0".into() } else { s.into() }
 }

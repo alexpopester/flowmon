@@ -430,3 +430,29 @@ fn a_crictl_hop_captures_in_the_pod_s_network_from_the_node() {
     let e = err("crictl:ingest|eth0|");
     assert!(e.contains("crictl:<namespace>/<pod>"), "{e}");
 }
+
+#[test]
+fn a_cli_gauge_tap_reads_the_first_number_every_five_seconds_by_default() {
+    let spec = TapSpec::parse_gauge("ssh:vm>docker:web|ss -tn | wc -l").unwrap();
+
+    let flowmon::spec::Kind::Gauge(cmd, gauge) = &spec.kind else {
+        panic!("{spec:?}");
+    };
+    assert_eq!(cmd, &["sh", "-c", "ss -tn | wc -l"]);
+    assert_eq!(gauge.pattern, flowmon::gauge::Pattern::default());
+    assert_eq!(gauge.every, std::time::Duration::from_secs(5));
+    assert_eq!(spec.name, "web:ss");
+    assert_eq!(spec.what(), "ss -tn | wc -l");
+    // Run like a line tap: no sudo, a plain exec into the container.
+    let cmd = spec.capture_command(&Capture::default());
+    assert_eq!(
+        &cmd[4..],
+        ["docker", "exec", "web", "sh", "-c", "ss -tn | wc -l"]
+    );
+}
+
+#[test]
+fn a_gauge_tap_needs_a_command() {
+    let e = TapSpec::parse_gauge("local| ").unwrap_err().to_string();
+    assert!(e.contains("missing command"), "{e}");
+}

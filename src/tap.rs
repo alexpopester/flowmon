@@ -39,16 +39,21 @@ pub struct TapOptions {
     /// Also write what is counted to this new file: one pcap across restarts (whole
     /// packets only), or the lines.
     pub record: Option<std::path::PathBuf>,
+    /// After the command exits successfully, run it again this long after, instead of
+    /// with the restart backoff: for a gauge command that prints once.
+    pub rerun: Option<Duration>,
 }
 
 /// What a capture command writes to stdout.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum Stream {
     /// A pcap stream: each packet is an event.
     #[default]
     Pcap,
     /// Text: each line is an event.
     Lines,
+    /// Text: each line with a number (as the pattern finds it) is a reading.
+    Gauge(crate::gauge::Pattern),
 }
 
 impl Default for TapOptions {
@@ -58,6 +63,7 @@ impl Default for TapOptions {
             idle_after: Duration::from_secs(2),
             stream: Stream::Pcap,
             record: None,
+            rerun: None,
         }
     }
 }
@@ -222,7 +228,7 @@ fn supervise(
     let mut delay = retry.initial;
     loop {
         let started = Instant::now();
-        let outcome = run(child, shared, opts.stream, recorder.as_mut());
+        let outcome = run(child, shared, &opts.stream, recorder.as_mut());
         if started.elapsed() > retry.max {
             delay = retry.initial;
         }
@@ -239,7 +245,11 @@ fn supervise(
                     return;
                 }
                 Outcome::Failed(msg) => s.error = Some(msg),
-                Outcome::Ended => {}
+                Outcome::Ended => {
+                    if let Some(every) = opts.rerun {
+                        delay = every;
+                    }
+                }
             }
             s.retry_at = Some(Instant::now() + delay);
         }
@@ -277,7 +287,7 @@ fn supervise(
 fn run(
     mut child: Child,
     shared: &Mutex<Shared>,
-    stream: Stream,
+    stream: &Stream,
     recorder: Option<&mut Recorder>,
 ) -> Outcome {
     let pgid = child.id();
@@ -296,6 +306,10 @@ fn run(
         Stream::Pcap => read_packets(stdout, shared, recorder),
         Stream::Lines => {
             read_lines(stdout, shared, recorder);
+            Ok(())
+        }
+        Stream::Gauge(pattern) => {
+            read_gauge(stdout, pattern, shared, recorder);
             Ok(())
         }
     };
@@ -354,6 +368,31 @@ fn read_lines(mut stdout: impl Read, shared: &Mutex<Shared>, mut recorder: Optio
             start = end + 1;
         }
         partial = partial.saturating_add((n - start) as u32);
+    }
+}
+
+/// Read stdout's lines into the meter as readings until EOF; lines without a value
+/// are skipped (but recorded).
+fn read_gauge(
+    stdout: impl Read,
+    pattern: &crate::gauge::Pattern,
+    shared: &Mutex<Shared>,
+    mut recorder: Option<&mut Recorder>,
+) {
+    let mut stdout = BufReader::new(stdout);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match stdout.read_line(&mut line) {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+        if let Some(r) = recorder.as_deref_mut() {
+            r.write(line.as_bytes());
+        }
+        if let Some(v) = pattern.extract(line.trim_end()) {
+            shared.lock().unwrap().meter.record_value(Instant::now(), v);
+        }
     }
 }
 

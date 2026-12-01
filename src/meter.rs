@@ -48,6 +48,10 @@ pub struct Snapshot {
     /// The same packets found here and at the tap before this one in its path. Set
     /// by the path, never the meter.
     pub matched: Option<crate::matching::Match>,
+    /// A gauge's latest reading (None for taps that count events).
+    pub value: Option<f64>,
+    /// A gauge's last reading in each of the last `HISTORY_SECS` seconds, oldest first.
+    pub values: Vec<Option<f64>>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -55,6 +59,8 @@ struct Bucket {
     tick: u64,
     packets: u64,
     bytes: u64,
+    /// A gauge's last reading in this bucket.
+    value: Option<f64>,
 }
 
 pub struct Meter {
@@ -64,6 +70,8 @@ pub struct Meter {
     idle_after: Duration,
     total_packets: u64,
     total_bytes: u64,
+    /// A gauge's latest reading, and when it was taken.
+    value: Option<(Instant, f64)>,
 }
 
 impl Meter {
@@ -79,6 +87,7 @@ impl Meter {
             idle_after: DEFAULT_IDLE_AFTER,
             total_packets: 0,
             total_bytes: 0,
+            value: None,
         }
     }
 
@@ -96,6 +105,7 @@ impl Meter {
                 tick,
                 packets: 0,
                 bytes: 0,
+                value: None,
             };
         }
         slot.packets += 1;
@@ -103,6 +113,17 @@ impl Meter {
         self.total_packets += 1;
         self.total_bytes += wire_len as u64;
         self.last_seen = Some(self.last_seen.map_or(now, |t| t.max(now)));
+    }
+
+    /// A gauge reading `v` taken at `now`. It counts as an event too, so the state
+    /// (flowing, idle, ...) works as for any tap.
+    pub fn record_value(&mut self, now: Instant, v: f64) {
+        self.record(now, 0);
+        let tick = self.tick(now);
+        self.ring[(tick % RING_LEN as u64) as usize].value = Some(v);
+        if self.value.is_none_or(|(at, _)| at <= now) {
+            self.value = Some((now, v));
+        }
     }
 
     pub fn snapshot(&self, now: Instant) -> Snapshot {
@@ -121,6 +142,13 @@ impl Meter {
                     }
                     None => 0,
                 }
+            })
+            .collect();
+        let values = (0..HISTORY_SECS as u64)
+            .map(|i| {
+                let sec = cur_sec.checked_sub(HISTORY_SECS as u64 - 1 - i)?;
+                let first = sec * BUCKETS_PER_SEC;
+                self.last_value(first, first + BUCKETS_PER_SEC - 1)
             })
             .collect();
 
@@ -148,11 +176,23 @@ impl Meter {
             total_bytes: self.total_bytes,
             error: None,
             matched: None,
+            value: self.value.map(|(_, v)| v),
+            values,
         }
     }
 
     fn tick(&self, t: Instant) -> u64 {
         (t.saturating_duration_since(self.started).as_nanos() / BUCKET.as_nanos()) as u64
+    }
+
+    /// The latest gauge reading in ticks `first..=last` still held by the ring.
+    fn last_value(&self, first: u64, last: u64) -> Option<f64> {
+        self.ring
+            .iter()
+            .filter(|b| b.tick != u64::MAX && b.tick >= first && b.tick <= last)
+            .filter_map(|b| Some((b.tick, b.value?)))
+            .max_by_key(|&(tick, _)| tick)
+            .map(|(_, v)| v)
     }
 
     /// Packets and bytes in ticks `first..=last` still held by the ring.

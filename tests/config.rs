@@ -253,3 +253,70 @@ fn saved_line_taps_read_back_the_same() {
         .collect();
     assert_eq!(back, taps, "{text}");
 }
+
+#[test]
+fn gauge_taps_take_a_command_pattern_interval_and_bounds() {
+    use flowmon::spec::{Gauge, Kind};
+    let config = parse(
+        r#"
+[path.p]
+taps = [
+  { via = "ssh:vm", kind = "gauge", cmd = "ss -tn | wc -l", every = "10s", min = 1, max = 500 },
+  { name = "lag", kind = "gauge", cmd = ["kafka-lag", "ingest"], pattern = "lag: {}" },
+]
+"#,
+    );
+    let taps = &config.paths[0].taps;
+
+    assert_eq!(
+        taps[0].spec.kind,
+        Kind::Gauge(
+            vec!["sh".into(), "-c".into(), "ss -tn | wc -l".into()],
+            Gauge {
+                every: Duration::from_secs(10),
+                ..Gauge::default()
+            }
+        )
+    );
+    assert_eq!((taps[0].min, taps[0].max), (Some(1.0), Some(500.0)));
+    let Kind::Gauge(_, gauge) = &taps[1].spec.kind else {
+        panic!("{:?}", taps[1]);
+    };
+    assert_eq!(gauge.pattern, "lag: {}".parse().unwrap());
+    assert_eq!(gauge.every, Duration::from_secs(5));
+    assert_eq!((taps[1].min, taps[1].max), (None, None));
+}
+
+#[test]
+fn gauge_settings_are_checked() {
+    let e = error("[path.p]\ntaps = [{ kind = \"gauge\", cmd = \"x\", pattern = \"lag\" }]\n");
+    assert!(e.contains("{}"), "{e}");
+    let e = error("[path.p]\ntaps = [{ kind = \"line\", cmd = \"x\", pattern = \"n={}\" }]\n");
+    assert!(e.contains("gauge"), "{e}");
+    let e = error("[path.p]\ntaps = [{ iface = \"eth0\", max = 3 }]\n");
+    assert!(e.contains("gauge"), "{e}");
+    let e = error("[path.p]\ntaps = [{ kind = \"gauge\", cmd = \"x\", every = \"often\" }]\n");
+    assert!(e.contains("every"), "{e}");
+}
+
+#[test]
+fn saved_gauge_taps_read_back_the_same() {
+    use flowmon::spec::{Gauge, TapSpec};
+    let gauge = Gauge {
+        pattern: "p99={}ms".parse().unwrap(),
+        every: Duration::from_millis(2500),
+    };
+    let taps = vec![
+        TapSpec::parse_gauge("ssh:vm|ss -tn | wc -l").unwrap(),
+        TapSpec::new_gauge(vec![Hop::Local], vec!["lat".into()], gauge, None).unwrap(),
+    ];
+
+    let text = flowmon::config::to_toml("p", &taps);
+
+    let back: Vec<TapSpec> = parse(&text).paths[0]
+        .taps
+        .iter()
+        .map(|t| t.spec.clone())
+        .collect();
+    assert_eq!(back, taps, "{text}");
+}

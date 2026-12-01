@@ -645,3 +645,67 @@ fn loss_between_hops_is_exact_when_the_same_packets_are_found_at_both() {
         "{stdout}"
     );
 }
+
+#[test]
+fn a_gauge_tap_shows_the_number_its_command_prints() {
+    let out = flowmon(&["--for", "1", "-g", "local|echo 'load average: 0.42, 0.30'"]);
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let row = stdout
+        .lines()
+        .rev()
+        .find(|l| l.starts_with("local:echo"))
+        .expect(&stdout);
+    assert!(row.contains("flowing"), "{stdout}");
+    assert!(row.contains(" 0.42 "), "{stdout}");
+    assert!(!row.contains("b/s"), "{stdout}");
+}
+
+#[test]
+fn check_warns_when_a_gauge_is_out_of_bounds() {
+    let config = write_config(
+        "gauge-bounds",
+        r#"
+[path.app]
+taps = [
+  { name = "conns", kind = "gauge", cmd = "echo 'estab: 42'", pattern = "estab: {}", max = 10 },
+]
+"#,
+    );
+
+    let out = flowmon(&["check", path_str(&config), "--for", "1"]);
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "out of bounds only warns: {stdout}");
+    assert!(
+        stdout.contains("WARN: conns degraded (above max 10)"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn a_gauge_between_two_hops_does_not_stop_packet_matching_across_it() {
+    let script = fake_tcpdump_lossy_pair("matched-gauge");
+    let out = flowmon(&[
+        "check",
+        "--no-sudo",
+        "--tcpdump",
+        path_str(&script),
+        "--for",
+        "1",
+        "-t",
+        "local|a|",
+        "-g",
+        "local|echo 3",
+        "-t",
+        "local|b|",
+    ]);
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let row = stdout
+        .lines()
+        .rev()
+        .find(|l| l.starts_with("local:b"))
+        .expect(&stdout);
+    assert!(row.contains("−30% · 3.0ms"), "{stdout}");
+}

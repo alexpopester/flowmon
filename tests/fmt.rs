@@ -47,3 +47,32 @@ fn exact_loss_comes_with_latency_and_an_estimate_says_so() {
     assert_eq!(fmt::verdict_note(&exact(0.0, -0.002)), "−2.0ms");
     assert_eq!(fmt::verdict_note(&estimate), "≈−30%");
 }
+
+#[test]
+fn gauge_values_keep_small_decimals_and_shorten_big_numbers() {
+    assert_eq!(fmt::value(42.0), "42");
+    assert_eq!(fmt::value(0.42), "0.42");
+    assert_eq!(fmt::value(17.5), "17.5");
+    assert_eq!(fmt::value(-3.0), "-3");
+    assert_eq!(fmt::value(1234.0), "1.2k");
+    assert_eq!(fmt::value(-2_500_000.0), "-2.5M");
+}
+
+#[test]
+fn a_gauge_out_of_bounds_says_which_bound() {
+    use flowmon::chain::{OutOfRange, Verdict};
+    let out = |o| Verdict {
+        out_of_range: Some(o),
+        degraded: true,
+        ..Verdict::default()
+    };
+
+    assert_eq!(
+        fmt::verdict_note(&out(OutOfRange::Above(500.0))),
+        "above max 500"
+    );
+    assert_eq!(
+        fmt::verdict_note(&out(OutOfRange::Below(0.5))),
+        "below min 0.5"
+    );
+}

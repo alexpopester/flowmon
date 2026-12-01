@@ -121,3 +121,33 @@ fn recent_windows_of_meters_started_at_different_times_line_up() {
         b.snapshot(now).recent_packets
     );
 }
+
+#[test]
+fn a_gauge_shows_its_latest_reading_and_the_last_reading_of_each_second() {
+    let t0 = Instant::now();
+    let mut meter = Meter::new(t0);
+    meter.record_value(t0 + ms(100), 5.0);
+    meter.record_value(t0 + ms(900), 7.0);
+    // Nothing in second 1.
+    meter.record_value(t0 + ms(2500), 3.5);
+
+    let snap = meter.snapshot(t0 + ms(2600));
+
+    assert_eq!(snap.value, Some(3.5));
+    assert_eq!(snap.state, TapState::Flowing);
+    assert_eq!(snap.total_packets, 3, "readings count like events");
+    let n = snap.values.len();
+    assert_eq!(snap.values[n - 3..], [Some(7.0), None, Some(3.5)]);
+}
+
+#[test]
+fn a_meter_counting_events_has_no_value() {
+    let t0 = Instant::now();
+    let mut meter = Meter::new(t0);
+    meter.record(t0, 100);
+
+    let snap = meter.snapshot(t0 + ms(10));
+
+    assert_eq!(snap.value, None);
+    assert!(snap.values.iter().all(Option::is_none));
+}

@@ -20,6 +20,8 @@ fn snap(state: TapState, pps: f64, bps: f64) -> Snapshot {
         total_bytes: 0,
         error: None,
         matched: None,
+        value: None,
+        values: vec![None; 10],
     }
 }
 
@@ -31,6 +33,7 @@ fn row<'a>(name: &'a str, status: &'a Snapshot) -> Row<'a> {
         status,
         verdict: Verdict::default(),
         lines: false,
+        gauge: false,
     }
 }
 
@@ -314,4 +317,25 @@ fn a_line_tap_shows_lines_per_second() {
     let line = line_with(&screen, "web:tail");
     assert!(line.contains("12 l/s") && !line.contains("pps"), "{line}");
     assert!(line.contains("tail -F /app/log"), "{line}");
+}
+
+#[test]
+fn a_gauge_shows_its_value_and_a_sparkline_of_values() {
+    let s = Snapshot {
+        value: Some(42.0),
+        values: vec![None, None, Some(10.0), Some(20.0), Some(42.0)],
+        ..snap(TapState::Flowing, 1.0, 0.0)
+    };
+    let conns = Row {
+        gauge: true,
+        iface: "gauge",
+        filter: "ss -tn | wc -l",
+        ..row("vm:ss", &s)
+    };
+    let screen = render(&[conns], &ViewOptions::default());
+
+    let line = line_with(&screen, "vm:ss");
+    assert!(line.contains(" 42 "), "{line}");
+    assert!(!line.contains("pps") && !line.contains("b/s"), "{line}");
+    assert!(line.contains("  ▁▃█"), "lowest to highest reading: {line}");
 }

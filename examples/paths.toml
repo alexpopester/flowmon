@@ -39,4 +39,7 @@ taps = [
   { via = ["ingest-vm", "docker:web"], iface = "eth0", filter = "tcp port 443" },
   # `via` defaults to local; no filter captures everything.
   { iface = "lo" },
+  # A gauge tap: a number its command prints (the first on each line, or where
+  # pattern = "lag: {}" says). A command that exits is re-run every `every`.
+  { name = "web conns", via = ["ingest-vm", "docker:web"], kind = "gauge", cmd = "ss -tn state established | wc -l", every = "10s", max = 500 },
 ]

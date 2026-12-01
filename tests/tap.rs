@@ -367,3 +367,49 @@ fn keeps_a_trail_of_which_packets_it_saw_and_when() {
         ]
     );
 }
+
+fn gauge(pattern: &str) -> flowmon::tap::TapOptions {
+    flowmon::tap::TapOptions {
+        stream: flowmon::tap::Stream::Gauge(pattern.parse().unwrap()),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_gauge_tap_reads_values_from_the_lines_that_have_one() {
+    let tap = Tap::start_with(
+        argv(&[
+            "sh",
+            "-c",
+            "echo 'lag: 5'; echo noise; echo 'lag: 7'; exec sleep 30",
+        ]),
+        gauge("lag: {}"),
+    );
+
+    wait_until("2 readings", || tap.status().total_packets == 2);
+    std::thread::sleep(Duration::from_millis(100));
+    let status = tap.status();
+    assert_eq!(status.value, Some(7.0));
+    assert_eq!(status.total_packets, 2, "the noise line isn't a reading");
+    assert_eq!(status.state, TapState::Flowing);
+}
+
+#[test]
+fn a_gauge_command_that_prints_once_is_rerun_at_its_interval() {
+    let counter = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("gauge-counter");
+    let _ = std::fs::remove_file(&counter);
+    let script = format!(
+        "n=$(cat {c} 2>/dev/null || echo 0); n=$((n+1)); echo $n > {c}; echo \"n=$n\"",
+        c = counter.display()
+    );
+    let opts = flowmon::tap::TapOptions {
+        rerun: Some(Duration::from_millis(100)),
+        ..gauge("n={}")
+    };
+
+    let tap = Tap::start_with(argv(&["sh", "-c", &script]), opts);
+
+    // With the restart backoff (1 s, then 2 s) it would get to 2 at most.
+    wait_until("5 runs", || tap.status().value.is_some_and(|v| v >= 5.0));
+    assert_eq!(tap.status().error, None);
+}

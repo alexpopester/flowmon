@@ -73,6 +73,44 @@ pub enum Kind {
     Pcap,
     /// Output lines of this command (one line, one event).
     Line(Vec<String>),
+    /// Numbers this command prints (one line, one reading).
+    Gauge(Vec<String>, Gauge),
+}
+
+impl Kind {
+    /// The command a line or gauge tap runs.
+    pub fn cmd(&self) -> Option<&[String]> {
+        match self {
+            Kind::Pcap => None,
+            Kind::Line(cmd) | Kind::Gauge(cmd, _) => Some(cmd),
+        }
+    }
+
+    /// "line tap", "gauge tap": for messages.
+    fn label(&self) -> &'static str {
+        match self {
+            Kind::Pcap => "tap",
+            Kind::Line(_) => "line tap",
+            Kind::Gauge(..) => "gauge tap",
+        }
+    }
+}
+
+/// How a gauge tap reads its command's output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Gauge {
+    pub pattern: crate::gauge::Pattern,
+    /// When the command prints and exits, run it again this often.
+    pub every: std::time::Duration,
+}
+
+impl Default for Gauge {
+    fn default() -> Self {
+        Gauge {
+            pattern: crate::gauge::Pattern::default(),
+            every: std::time::Duration::from_secs(5),
+        }
+    }
 }
 
 /// How captures are run, wherever the tap lives.
@@ -290,7 +328,7 @@ impl TapSpec {
             Some((last, [])) => format!("on {last}"),
             Some((last, jumps)) => format!("on {last} (via {})", jumps.join(", ")),
         };
-        if let Kind::Line(_) = self.kind {
+        if self.kind.cmd().is_some() {
             if let Some(Hop::Container(runtime, name)) = self.via.last() {
                 place += &format!(", in {} container {name}", runtime.command());
             }
@@ -326,7 +364,7 @@ impl TapSpec {
     fn at_location(&self, mut cmd: Vec<String>, capture: &Capture) -> Vec<String> {
         let segments = segments(&self.via);
         for (i, segment) in segments.iter().enumerate().rev() {
-            let line = matches!(self.kind, Kind::Line(_));
+            let line = self.kind.cmd().is_some();
             cmd = segment.wrap(cmd, capture, i == 0, line);
         }
         cmd
@@ -354,7 +392,7 @@ impl TapSpec {
 
     /// The bare capture, unwrapped: tcpdump writing pcap to stdout.
     pub fn capture_argv(&self, capture: &Capture) -> Vec<String> {
-        if let Kind::Line(cmd) = &self.kind {
+        if let Some(cmd) = self.kind.cmd() {
             // A plain exec into the container: the command is meant to run there.
             let mut argv: Vec<String> = match self.via.last() {
                 Some(Hop::Container(runtime, name)) => {
@@ -468,21 +506,39 @@ impl TapSpec {
         cmd: Vec<String>,
         name: Option<String>,
     ) -> Result<TapSpec, SpecError> {
+        TapSpec::new_command(via, Kind::Line(cmd), name)
+    }
+
+    /// A gauge tap: reads the numbers `cmd` prints. Named like a line tap.
+    pub fn new_gauge(
+        via: Vec<Hop>,
+        cmd: Vec<String>,
+        gauge: Gauge,
+        name: Option<String>,
+    ) -> Result<TapSpec, SpecError> {
+        TapSpec::new_command(via, Kind::Gauge(cmd, gauge), name)
+    }
+
+    fn new_command(via: Vec<Hop>, kind: Kind, name: Option<String>) -> Result<TapSpec, SpecError> {
+        let label = kind.label();
         check_container_last(&via)?;
         if let Some(Hop::Container(Runtime::Crictl, _)) = via.last() {
-            return Err(SpecError(
-                "line taps can't use a crictl hop: use kubectl:<namespace>/<pod>".into(),
-            ));
+            return Err(SpecError(format!(
+                "{label}s can't use a crictl hop: use kubectl:<namespace>/<pod>"
+            )));
         }
-        if cmd.is_empty() || cmd[0].is_empty() {
-            return Err(SpecError("a line tap needs a command".into()));
+        if kind
+            .cmd()
+            .is_none_or(|cmd| cmd.is_empty() || cmd[0].is_empty())
+        {
+            return Err(SpecError(format!("a {label} needs a command")));
         }
         let mut spec = TapSpec {
             name: String::new(),
             via,
             iface: String::new(),
             filter: String::new(),
-            kind: Kind::Line(cmd),
+            kind,
         };
         spec.name = name.unwrap_or_else(|| format!("{}:{}", spec.place(), spec.program()));
         Ok(spec)
@@ -490,18 +546,34 @@ impl TapSpec {
 
     /// CLI form of a line tap: `<hops>|<command>`, the command run by `sh -c`.
     pub fn parse_line(s: &str) -> Result<TapSpec, SpecError> {
+        TapSpec::parse_command(s, Kind::Line(Vec::new()))
+    }
+
+    /// CLI form of a gauge tap: `<hops>|<command>`, reading the first number on each
+    /// line, the command re-run every 5 s when it exits.
+    pub fn parse_gauge(s: &str) -> Result<TapSpec, SpecError> {
+        TapSpec::parse_command(s, Kind::Gauge(Vec::new(), Gauge::default()))
+    }
+
+    /// `<hops>|<command>` as a tap of `kind`, whose command is filled in here.
+    fn parse_command(s: &str, kind: Kind) -> Result<TapSpec, SpecError> {
+        let label = kind.label();
         let Some((location, command)) = s.split_once('|') else {
             return Err(SpecError(format!(
-                "line tap {s:?}: expected <hops>|<command>"
+                "{label} {s:?}: expected <hops>|<command>"
             )));
         };
         let command = command.trim();
         if command.is_empty() {
-            return Err(SpecError(format!("line tap {s:?}: missing command")));
+            return Err(SpecError(format!("{label} {s:?}: missing command")));
         }
         let via = parse_hops(location)?;
-        let cmd = ["sh", "-c", command].map(String::from).into();
-        TapSpec::new_line(via, cmd, None).map_err(|e| SpecError(format!("line tap {s:?}: {e}")))
+        let cmd: Vec<String> = ["sh", "-c", command].map(String::from).into();
+        let kind = match kind {
+            Kind::Gauge(_, gauge) => Kind::Gauge(cmd, gauge),
+            _ => Kind::Line(cmd),
+        };
+        TapSpec::new_command(via, kind, None).map_err(|e| SpecError(format!("{label} {s:?}: {e}")))
     }
 
     /// The container, or the last host: for names.
@@ -516,10 +588,10 @@ impl TapSpec {
 
     /// The program a line tap runs, for its name: `tail` for `sh -c 'tail -F x'`.
     fn program(&self) -> &str {
-        let Kind::Line(cmd) = &self.kind else {
+        let Some(cmd) = self.kind.cmd() else {
             return "";
         };
-        let first = match cmd.as_slice() {
+        let first = match cmd {
             [sh, c, script, ..] if sh == "sh" && c == "-c" => {
                 script.split_whitespace().next().unwrap_or(sh)
             }
@@ -639,7 +711,7 @@ impl TapSpec {
     pub fn what(&self) -> String {
         match &self.kind {
             Kind::Pcap => self.filter.clone(),
-            Kind::Line(cmd) => match cmd.as_slice() {
+            Kind::Line(cmd) | Kind::Gauge(cmd, _) => match cmd.as_slice() {
                 [sh, c, script] if sh == "sh" && c == "-c" => script.clone(),
                 _ => crate::shell::join(cmd.iter().map(String::as_str)),
             },
